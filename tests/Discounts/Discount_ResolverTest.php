@@ -220,6 +220,18 @@ class Discount_ResolverTest extends TestCase {
 		$result = $resolver->resolve( $this->product( 100, 90 ) );
 		$this->assertSame( 80.0, $result->unit_price );
 		$this->assertSame( 90.0, $result->base_price );
+		// Strike price is the regular it was computed from: 100 → 80 (-20%),
+		// not 90 → 80 (-11%) which reads as a discount on the discount.
+		$this->assertSame( 100.0, $result->display_base );
+		$this->assertSame( 100.0, \StoreDash\Discounts\Engine\Dynamic_Price_Display::display_base( $result ) );
+	}
+
+	public function test_apply_to_sale_price_true_strikes_the_sale_price() {
+		$resolver = $this->make_resolver(
+			array( $this->discount( array( 'amount' => '20.00', 'apply_to_sale_price' => '1' ) ) )
+		);
+		$result = $resolver->resolve( $this->product( 100, 90 ) );
+		$this->assertSame( 90.0, $result->display_base );
 	}
 
 	// ── Amount math + invariants ────────────────────────────────────────

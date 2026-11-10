@@ -534,6 +534,10 @@ class Discount_Resolver {
 			'kind'       => 'price',
 			'unit_price' => $unit,
 			'base_price' => $current,
+			// Struck-through "was" price: the price the rule was computed from.
+			// Priced off regular (apply_to_sale_price off) → show regular, so a
+			// 20% rule over a 17% merchant sale reads 100 → 80, not 83 → 80.
+			'display_base' => $basis,
 			'savings'    => ( $current - $unit ) * $quantity,
 			'bogo'       => null,
 		);
@@ -585,6 +589,7 @@ class Discount_Resolver {
 			'kind'       => 'quantity',
 			'unit_price' => $unit,
 			'base_price' => $current,
+			'display_base' => $basis,
 			'savings'    => ( $current - $unit ) * $quantity,
 			'bogo'       => null,
 			'tier'       => array(

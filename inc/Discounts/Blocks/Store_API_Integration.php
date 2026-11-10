@@ -586,7 +586,7 @@ class Store_API_Integration {
 			return $data;
 		}
 
-		$original_price   = $result->base_price;
+		$original_price   = \StoreDash\Discounts\Engine\Dynamic_Price_Display::display_base( $result );
 		$discounted_price = $result->unit_price;
 		$savings          = $original_price - $discounted_price;
 		$percentage       = round( ( $savings / $original_price ) * 100 );

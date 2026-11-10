@@ -169,7 +169,7 @@ class Dynamic_Price_Display {
 
 			// Generate sale-style HTML: base is the price the customer would
 			// otherwise pay (sale price when on sale), per the resolution rulebook.
-			$price_html = $this->format_sale_price_html( $result->base_price, $result->unit_price, $product );
+			$price_html = $this->format_sale_price_html( self::display_base( $result ), $result->unit_price, $product );
 
 			// Cache result
 			$this->html_cache[ $product_id ] = $price_html;
@@ -357,7 +357,8 @@ class Dynamic_Price_Display {
 			return $html; // Use default badge for merchant sales.
 		}
 
-		$percentage = (int) round( ( ( $result->base_price - $result->unit_price ) / $result->base_price ) * 100 );
+		$display_base = self::display_base( $result );
+		$percentage   = (int) round( ( ( $display_base - $result->unit_price ) / $display_base ) * 100 );
 
 		if ( $percentage <= 0 ) {
 			return $html;
@@ -389,7 +390,7 @@ class Dynamic_Price_Display {
 
 		if ( $result && null !== $result->unit_price ) {
 			$variation_data['storedash_discount'] = array(
-				'original_price'   => $result->base_price,
+				'original_price'   => self::display_base( $result ),
 				'discounted_price' => $result->unit_price,
 				'discount_name'    => $result->discount->name,
 				'discount_amount'  => (float) $result->discount->amount,
@@ -397,7 +398,7 @@ class Dynamic_Price_Display {
 			);
 
 			$variation_data['price_html'] = $this->format_sale_price_html(
-				$result->base_price,
+				self::display_base( $result ),
 				$result->unit_price,
 				$variation
 			);
@@ -427,6 +428,20 @@ class Dynamic_Price_Display {
 		}
 
 		return null !== $this->resolver->resolve( $variation, 1, 'display' );
+	}
+
+	/**
+	 * Struck-through "was" price for a resolved discount: the price the rule
+	 * was computed from (regular unless apply_to_sale_price), falling back to
+	 * base_price for kinds that do not carry one (BOGO).
+	 *
+	 * @param object $result Resolver result.
+	 * @return float
+	 */
+	public static function display_base( $result ) {
+		return isset( $result->display_base ) && (float) $result->display_base > 0
+			? (float) $result->display_base
+			: (float) $result->base_price;
 	}
 
 	/**
