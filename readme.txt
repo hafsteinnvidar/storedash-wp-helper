@@ -6,7 +6,7 @@ Tested up to: 7.1
 Requires PHP: 7.4
 WC requires at least: 6.0.0
 WC tested up to: 10.9
-Stable tag: 1.34.1
+Stable tag: 1.35.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -142,6 +142,9 @@ Your use of these services is subject to the Storedash Terms of Service
 (https://storedash.app/privacy).
 
 == Changelog ==
+
+= 1.35.0 =
+* Discounts: sale badges drawn by WooLentor (ShopLentor) product widgets now show the real discount percentage. Before, a product discounted by Storedash could show "0%".
 
 = 1.34.1 =
 * Discounts: when a Storedash discount beats a product that is already on sale, the crossed-out price is now the full price. A 20% discount shows full price → 20% off, instead of looking like a small discount on top of the sale price.
