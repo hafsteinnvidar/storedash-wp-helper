@@ -195,21 +195,11 @@ class Store_API_Integration {
 
 		$this->is_pricing = true;
 		try {
-			$result = $this->get_resolver()->resolve_for_display( $product );
+			// Never raises a price: the stored value wins if it is already lower.
+			return $this->get_resolver()->display_price( $product, $price );
 		} finally {
 			$this->is_pricing = false;
 		}
-
-		if ( ! $result || null === $result->unit_price ) {
-			return $price;
-		}
-
-		// Never raise a price: the stored value wins if it is already lower.
-		if ( '' !== (string) $price && (float) $price <= (float) $result->unit_price ) {
-			return $price;
-		}
-
-		return $result->unit_price;
 	}
 
 	/**

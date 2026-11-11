@@ -84,6 +84,18 @@ class Discount_Resolver {
 	protected $cheapest_allocations = array();
 
 	/**
+	 * How many resolve() calls are on the stack right now, across ALL resolver
+	 * instances. resolve() reads the product's own regular/sale price; a filter
+	 * that swaps those for a discounted value (Compat\Display_Price_Scope) must
+	 * stand down while this is non-zero, or the rule would be priced from an
+	 * already-discounted number and compound.
+	 *
+	 * @since 1.35.0
+	 * @var int
+	 */
+	protected static $resolving = 0;
+
+	/**
 	 * Constructor with test-friendly injection (mirrors Discount_Priority_Resolver).
 	 *
 	 * @param Discount_Matcher|null           $matcher           Optional matcher.
@@ -128,27 +140,72 @@ class Discount_Resolver {
 			return $this->cache[ $cache_key ];
 		}
 
-		$ceiling = $this->priority_resolver->get_priority_ceiling( $product );
-		$best    = null;
+		$best = null;
 
-		foreach ( $this->get_candidates( $context ) as $discount ) {
-			if ( $this->priority_resolver->is_suppressed( $discount, $ceiling ) ) {
-				continue;
+		++self::$resolving;
+		try {
+			$ceiling = $this->priority_resolver->get_priority_ceiling( $product );
+
+			foreach ( $this->get_candidates( $context ) as $discount ) {
+				if ( $this->priority_resolver->is_suppressed( $discount, $ceiling ) ) {
+					continue;
+				}
+				if ( ! $this->is_eligible( $discount, $product, $context ) ) {
+					continue;
+				}
+				$application = $this->compute_application( $discount, $product, $quantity, $context, $cart_item_key );
+				if ( null === $application ) {
+					continue;
+				}
+				if ( null === $best || $this->beats( $application, $best ) ) {
+					$best = $application;
+				}
 			}
-			if ( ! $this->is_eligible( $discount, $product, $context ) ) {
-				continue;
-			}
-			$application = $this->compute_application( $discount, $product, $quantity, $context, $cart_item_key );
-			if ( null === $application ) {
-				continue;
-			}
-			if ( null === $best || $this->beats( $application, $best ) ) {
-				$best = $application;
-			}
+		} finally {
+			--self::$resolving;
 		}
 
 		$this->cache[ $cache_key ] = $best;
 		return $best;
+	}
+
+	/**
+	 * Whether any resolver is mid-resolution (reading raw merchant prices).
+	 *
+	 * @since 1.35.0
+	 *
+	 * @return bool
+	 */
+	public static function is_resolving() {
+		return self::$resolving > 0;
+	}
+
+	/**
+	 * The price a display surface should show for a product: the resolved
+	 * discount price, or the stored value when no rule applies or the stored
+	 * value is already lower (a discount never raises a price).
+	 *
+	 * Shared by every "swap the price other code reads" filter — the Store API
+	 * product routes and the page-builder compat scope — so they cannot drift.
+	 *
+	 * @since 1.35.0
+	 *
+	 * @param WC_Product   $product Product object.
+	 * @param string|float $stored  The value WooCommerce would have returned.
+	 * @return string|float Discounted unit price, or $stored untouched.
+	 */
+	public function display_price( $product, $stored ) {
+		$result = $this->resolve_for_display( $product );
+
+		if ( ! $result || null === $result->unit_price ) {
+			return $stored;
+		}
+
+		if ( '' !== (string) $stored && (float) $stored <= (float) $result->unit_price ) {
+			return $stored;
+		}
+
+		return $result->unit_price;
 	}
 
 	/**
@@ -530,16 +587,16 @@ class Discount_Resolver {
 		}
 
 		return (object) array(
-			'discount'   => $discount,
-			'kind'       => 'price',
-			'unit_price' => $unit,
-			'base_price' => $current,
+			'discount'     => $discount,
+			'kind'         => 'price',
+			'unit_price'   => $unit,
+			'base_price'   => $current,
 			// Struck-through "was" price: the price the rule was computed from.
 			// Priced off regular (apply_to_sale_price off) → show regular, so a
 			// 20% rule over a 17% merchant sale reads 100 → 80, not 83 → 80.
 			'display_base' => $basis,
-			'savings'    => ( $current - $unit ) * $quantity,
-			'bogo'       => null,
+			'savings'      => ( $current - $unit ) * $quantity,
+			'bogo'         => null,
 		);
 	}
 
@@ -585,14 +642,14 @@ class Discount_Resolver {
 		}
 
 		return (object) array(
-			'discount'   => $discount,
-			'kind'       => 'quantity',
-			'unit_price' => $unit,
-			'base_price' => $current,
+			'discount'     => $discount,
+			'kind'         => 'quantity',
+			'unit_price'   => $unit,
+			'base_price'   => $current,
 			'display_base' => $basis,
-			'savings'    => ( $current - $unit ) * $quantity,
-			'bogo'       => null,
-			'tier'       => array(
+			'savings'      => ( $current - $unit ) * $quantity,
+			'bogo'         => null,
+			'tier'         => array(
 				'min_quantity'  => isset( $tier['min_quantity'] ) ? (int) $tier['min_quantity'] : 0,
 				'max_quantity'  => ( isset( $tier['max_quantity'] ) && '' !== $tier['max_quantity'] ) ? (int) $tier['max_quantity'] : null,
 				'discount'      => (float) $tier['discount'],

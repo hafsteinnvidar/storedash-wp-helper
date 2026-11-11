@@ -23,6 +23,10 @@ inc/Discounts/
 │   ├── Quantity_Discount_Rule.php      # Tier presentation + tier math helpers
 │   ├── Trait_Sale_Check.php            # Shared merchant sale detection
 │   └── Discount_Priority_Resolver.php  # Cross-engine priority ceiling (used by the resolver)
+├── Compat/
+│   ├── Display_Price_Scope.php         # Temporarily makes price getters report the discount price (for third-party badges)
+│   ├── Elementor_Widget_Compat.php     # Base adapter: opens the scope around one add-on's Elementor widgets
+│   └── WooLentor_Compat.php            # WooLentor / ShopLentor product widgets
 ├── Sync/
 │   ├── Discount_DB_Handler.php         # WordPress database CRUD
 │   └── Discount_Sync_Manager.php       # Supabase → WordPress sync
@@ -116,6 +120,20 @@ The sole decision-maker. `resolve( $product, $qty, $context )` returns the winni
 ### Dynamic_Price_Display
 
 Hooks into `woocommerce_get_price_html` and related filters to show strikethrough prices on product pages and archives. Skipped for REST API and cart/checkout contexts (`should_process()`). All price math is delegated to `Discount_Resolver` (display context), so the struck-through catalog price matches what the cart charges.
+
+### Third-party badge compat (`Compat/`, since 1.35.0)
+
+A discount is never written to the product — only the price HTML and the on-sale flag change. Add-ons that print their **own** "-20%" badge ignore the price HTML and do arithmetic on `$product->get_price()` / `get_sale_price()` / `get_variation_prices()`, so they saw an on-sale product whose price equals its regular price and printed **"0%"** (Luxa + WooLentor, 2026-11-10).
+
+`Display_Price_Scope` fixes that without a site-wide price swap: while a scope is open, those reads return the resolved discount price (via `Discount_Resolver::display_price()`, the same rule the Store API product filters use); when it closes they are the merchant's stored values again. An adapter decides when it is open — `WooLentor_Compat` opens it only around WooLentor's product-card widgets (Elementor's `elementor/frontend/widget/before_render` / `after_render` pair).
+
+Rules that keep it safe — do not relax them:
+
+- **Never global.** Feeds, pixels, catalog syncs and the cart read the same getters. Cart/checkout pages and cart-side widgets are never scoped, and the swap stands down while cart totals are calculating.
+- **Never compounds.** The resolver reads the product's own regular/sale price; `Discount_Resolver::is_resolving()` makes the swap hand back the real values during a resolution. Removing that guard recurses forever (covered by `Display_Price_ScopeTest`).
+- **Variation price table** is cached by WooCommerce in a transient; the scope folds the active-discount signature into the cache key.
+
+**Adding another add-on:** subclass `Elementor_Widget_Compat`, implement `supports_widget( $name )` (product-card widgets only — a widget wrongly left out just keeps its "0%", a cart widget wrongly let in shows a wrong line price), and register it next to `WooLentor_Compat` in `Discounts_Manager::init_discount_hooks()`. A non-Elementor add-on calls `Display_Price_Scope::enter()` / `leave()` around its own render hooks. One-off sites can use the `storedash_discount_compat_widget` filter.
 
 ### Cart_Discount_Orchestrator
 

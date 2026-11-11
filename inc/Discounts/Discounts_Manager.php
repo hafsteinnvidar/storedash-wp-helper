@@ -17,6 +17,8 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 use StoreDash\Discounts\Engine\Bogo_Discount_Rule;
 use StoreDash\Discounts\Engine\Quantity_Discount_Rule;
+use StoreDash\Discounts\Compat\Display_Price_Scope;
+use StoreDash\Discounts\Compat\WooLentor_Compat;
 use StoreDash\Discounts\Engine\Dynamic_Price_Display;
 use StoreDash\Discounts\Engine\Cart_Discount_Orchestrator;
 use StoreDash\Discounts\Sync\Discount_DB_Handler;
@@ -176,6 +178,12 @@ class Discounts_Manager {
 		// Register dynamic price display hooks — styles product/category/tag/brand/
 		// store_wide discounts on shop and product pages (display only).
 		$this->price_display->register_hooks();
+
+		// Page-builder add-ons that print their own "-20%" badge from the stored
+		// price instead of the price HTML. Each adapter opens a narrow price
+		// scope around its own widgets only (see Compat\Display_Price_Scope).
+		$price_scope = new Display_Price_Scope( $this->price_display->get_resolver() );
+		( new WooLentor_Compat( $price_scope ) )->register_hooks();
 
 		// Register BOGO discount hooks (cart-only).
 		$this->bogo_engine->register_hooks();

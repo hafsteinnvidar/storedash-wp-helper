@@ -69,6 +69,18 @@ class Dynamic_Price_Display {
 	}
 
 	/**
+	 * Expose the resolver so compat layers share its per-request cache instead
+	 * of resolving every product a second time.
+	 *
+	 * @since 1.35.0
+	 *
+	 * @return Discount_Resolver
+	 */
+	public function get_resolver() {
+		return $this->resolver;
+	}
+
+	/**
 	 * Register all WooCommerce hooks for price display.
 	 *
 	 * @since 2.0.0
