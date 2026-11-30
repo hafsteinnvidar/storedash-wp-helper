@@ -44,6 +44,11 @@ class Credit_Balance_Controller extends Abstract_Credit_Controller {
 	 * @return \WP_REST_Response|\WP_Error
 	 */
 	public function me( WP_REST_Request $request ) {
+		// Customer identity only (token or WP login cookie). A consumer-key
+		// identity is the key owner, never the shopper (audit 2026-11-30 MF-6).
+		if ( class_exists( '\StoreDash_Auth_Handler' ) && \StoreDash_Auth_Handler::authenticated_here() ) {
+			return $this->error( 'storedash_credit_unauthorized', 'Authentication required', 401 );
+		}
 		$user_id = get_current_user_id();
 		if ( $user_id <= 0 ) {
 			return $this->error( 'storedash_credit_unauthorized', 'Authentication required', 401 );

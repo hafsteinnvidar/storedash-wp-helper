@@ -260,6 +260,6 @@ class Earn_And_Fee_MathTest extends TestCase {
 	public function test_refund_share(): void {
 		$this->assertSame( 0.25, Refund_Handler::share( 250, 1000 ) );
 		$this->assertSame( 1.0, Refund_Handler::share( 5000, 1000 ), 'capped at 100%' );
-		$this->assertSame( 1.0, Refund_Handler::share( 10, 0 ), 'zero-total (fully credit-paid) order refunds everything' );
+		$this->assertSame( 1.0, Refund_Handler::share( 10, 0 ), 'zero total → 1.0 (defensive only: WC refunds a 0-total order for 0, which on_refund skips; Spend_Handler releases its credit on Refunded)' );
 	}
 }

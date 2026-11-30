@@ -12,6 +12,9 @@
  *    credit-holding row (type `reverse`, positive, original expiry).
  *                                                idem `refund_credit:{refund_id}`
  *
+ * Cancelling an order that earned credit reverses what is still unspent on its
+ * earn row (`woocommerce_order_status_cancelled`). idem `reverse_cancel:{order_id}:{n}`
+ *
  * @package StoreDash\Credit\Engine
  * @since   1.17.0
  */
@@ -55,6 +58,7 @@ class Refund_Handler {
 	 */
 	public function register_hooks(): void {
 		add_action( 'woocommerce_order_refunded', array( $this, 'on_refund' ), 20, 2 );
+		add_action( 'woocommerce_order_status_cancelled', array( $this, 'on_cancelled' ), 20, 1 );
 	}
 
 	/**
@@ -118,7 +122,13 @@ class Refund_Handler {
 			return;
 		}
 
-		$amount = Money::round( $earned * $share, 'nearest', $decimals );
+		// Refunds made before the earn were already left out of its basis, so
+		// pro-rate against what was still unrefunded then. No meta (earned
+		// before this was recorded) → base = order total → $share, as before.
+		$base       = (float) $order->get_total() - (float) $order->get_meta( Earn_Handler::META_EARNED_REFUNDED_BASE, true );
+		$earn_share = $base > 0 ? self::share( abs( (float) $refund->get_amount() ), $base ) : $share;
+
+		$amount = Money::round( $earned * $earn_share, 'nearest', $decimals );
 		if ( $amount <= 0 ) {
 			return;
 		}
@@ -152,6 +162,88 @@ class Refund_Handler {
 			);
 			Credit_Webhook::send( 'reversed', $result['row'], $result['affected'] );
 		}
+	}
+
+	/**
+	 * Cancel handler: reverse the credit the order earned (what is still unspent
+	 * on the earn row; refunds may already have reversed part of it).
+	 *
+	 * When nothing the customer kept is left over (no part was spent), the earn
+	 * meta is cleared so reopening the order earns again, once, with idem
+	 * `earn:{order_id}:{n+1}`. Otherwise the meta stays and a reopen never
+	 * re-earns (the customer already used part of the first earn).
+	 *
+	 * @param int $order_id Order id.
+	 */
+	public function on_cancelled( $order_id ): void {
+		$order = wc_get_order( $order_id );
+		if ( ! $order instanceof \WC_Order ) {
+			return;
+		}
+
+		$earned  = (float) $order->get_meta( Earn_Handler::META_EARNED, true );
+		$earn_id = (int) $order->get_meta( Earn_Handler::META_EARNED_ID, true );
+		if ( $earned <= 0 || $earn_id <= 0 ) {
+			return;
+		}
+
+		$n      = (int) $order->get_meta( Earn_Handler::META_EARN_CANCELS, true ) + 1;
+		$result = $this->ledger->reverse_earn(
+			$earn_id,
+			$earned,
+			'reverse_cancel:' . $order->get_id() . ':' . $n,
+			array(
+				'order_id' => $order->get_id(),
+				'user_id'  => $order->get_customer_id() ? (int) $order->get_customer_id() : null,
+			)
+		);
+		if ( is_wp_error( $result ) ) {
+			\StoreDash_Helpers::log_message( 'Rewards credit cancel reverse failed: ' . $result->get_error_message(), 'error', array( 'order_id' => $order->get_id() ) );
+			return;
+		}
+
+		$taken = $result ? abs( (float) $result['row']->amount ) : 0.0;
+		$fully = $taken + $this->refund_reversed_total( $order ) >= $earned - 0.0001;
+		$order->update_meta_data( Earn_Handler::META_EARN_CANCELS, $n );
+		if ( $fully ) {
+			$order->delete_meta_data( Earn_Handler::META_EARNED );
+			$order->delete_meta_data( Earn_Handler::META_EARNED_ID );
+			$order->delete_meta_data( Earn_Handler::META_EARNED_REFUNDED_BASE );
+		}
+
+		$created = $result && ! empty( $result['created'] );
+		if ( $created ) {
+			$order->add_order_note(
+				sprintf(
+					/* translators: %s: credit amount */
+					__( 'Reversed %s rewards credit after cancellation.', 'storedash' ),
+					wp_strip_all_tags( wc_price( $taken, array( 'currency' => $order->get_currency() ) ) )
+				)
+			);
+			Credit_Webhook::send( 'reversed', $result['row'], $result['affected'] );
+		}
+		if ( ! $fully && ( $created || 1 === $n ) ) {
+			$order->add_order_note( __( 'Rewards credit earned on this order was partly used or has expired, so it is not earned again if the order is reopened.', 'storedash' ) );
+		}
+
+		$order->save();
+	}
+
+	/**
+	 * Earned credit already reversed by the order's refunds (`reverse:{refund_id}` rows).
+	 *
+	 * @param \WC_Order $order Order.
+	 * @return float
+	 */
+	protected function refund_reversed_total( \WC_Order $order ): float {
+		$total = 0.0;
+		foreach ( $order->get_refunds() as $refund ) {
+			$row = $this->ledger->find_by_idem( 'reverse:' . $refund->get_id() );
+			if ( $row ) {
+				$total += abs( (float) $row->amount );
+			}
+		}
+		return $total;
 	}
 
 	/**

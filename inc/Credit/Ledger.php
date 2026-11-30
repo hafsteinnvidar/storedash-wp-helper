@@ -14,6 +14,12 @@
  * Every write is idempotent via the UNIQUE `idem_key` column: a second call with
  * the same key returns the existing row and touches nothing.
  *
+ * Every write that inserts a row or changes remaining / meta also sets the
+ * row's `revision` = GREATEST(revision + 1, now in UNIX microseconds) in SQL,
+ * so it rises on every change even under clock skew. Webhooks (row and each
+ * affected[] entry) and the credit/ledger feed carry it; the Storedash mirror
+ * applies only newer revisions and reconciles via feed_since_revision().
+ *
  * Storage access goes through the protected `db_*` primitives so the FIFO /
  * idempotency logic can be unit-tested against an in-memory double.
  *
@@ -101,6 +107,17 @@ class Ledger {
 		return gmdate( 'Y-m-d H:i:s' );
 	}
 
+	/**
+	 * Current time in UNIX microseconds, as a digit string (no 32-bit int
+	 * overflow). Floor for a row's next `revision`.
+	 *
+	 * @return string
+	 */
+	protected function now_revision(): string {
+		$parts = explode( ' ', microtime() ); // "0.12345600 1764500000".
+		return $parts[1] . substr( sprintf( '%.6F', (float) $parts[0] ), 2, 6 );
+	}
+
 	// ── Reads ─────────────────────────────────────────────────────────────
 
 	/**
@@ -175,6 +192,27 @@ class Ledger {
 		return array(
 			'rows'  => $this->db_rows_since( $since_utc, ( $page - 1 ) * $per_page, $per_page ),
 			'total' => $this->db_count_since( $since_utc ),
+		);
+	}
+
+	/**
+	 * Reconciliation feed by revision: rows inserted or changed at/after a
+	 * revision, ordered by (revision, id). Keyset: pass the last row's revision
+	 * + id as since_revision + after_id to get the rows strictly after it.
+	 *
+	 * @param string $since_revision Digit string (UNIX microseconds); '0' = all rows.
+	 * @param int    $after_id       0 = include rows AT since_revision; else only ids above it there.
+	 * @param int    $page           1-based page.
+	 * @param int    $per_page       Page size.
+	 * @return array { rows: object[], total: int }
+	 */
+	public function feed_since_revision( string $since_revision, int $after_id, int $page, int $per_page ): array {
+		$page     = max( 1, $page );
+		$per_page = max( 1, min( 500, $per_page ) );
+		$after_id = max( 0, $after_id );
+		return array(
+			'rows'  => $this->db_rows_since_revision( $since_revision, $after_id, ( $page - 1 ) * $per_page, $per_page ),
+			'total' => $this->db_count_since_revision( $since_revision, $after_id ),
 		);
 	}
 
@@ -256,7 +294,7 @@ class Ledger {
 	 * @param string $customer_key Customer key.
 	 * @param float  $amount       Positive amount to consume.
 	 * @param array  $args         idem_key (required), type (spend|adjust), user_id, order_id, note, meta.
-	 * @return array|WP_Error { row, affected: [{id, remaining}], created }.
+	 * @return array|WP_Error { row, affected: [{id, remaining, revision}], created }.
 	 *                        WP_Error 'storedash_credit_insufficient' when balance < amount.
 	 */
 	public function consume( string $customer_key, float $amount, array $args ) {
@@ -305,11 +343,8 @@ class Ledger {
 			$affected   = array();
 			foreach ( $allocation as $row_id => $taken ) {
 				$new_remaining = round( (float) $this->open_row_remaining( $open, $row_id ) - $taken, 4 );
-				$this->db_update_remaining( (int) $row_id, max( 0.0, $new_remaining ) );
-				$affected[] = array(
-					'id'        => (int) $row_id,
-					'remaining' => max( 0.0, $new_remaining ),
-				);
+				$revision      = $this->db_update_remaining( (int) $row_id, max( 0.0, $new_remaining ) );
+				$affected[]    = $this->affected_entry( (int) $row_id, max( 0.0, $new_remaining ), $revision );
 			}
 
 			$meta                 = isset( $args['meta'] ) && is_array( $args['meta'] ) ? $args['meta'] : array();
@@ -337,14 +372,18 @@ class Ledger {
 	 *
 	 * Restores `remaining` on exactly the rows the spend row took from (rows
 	 * that have since expired are not restored — that credit is gone) and
-	 * writes a positive `reverse` row with `remaining = NULL`.
+	 * writes a positive `reverse` row with `remaining = NULL` whose amount is
+	 * what was actually restored (0 when everything expired; the row is still
+	 * written so the spend is marked released).
 	 *
-	 * @param int    $order_id Order id.
-	 * @param string $idem_key Idempotency key (release:{order_id}[:n]).
-	 * @param array  $args     user_id, note.
+	 * @param int        $order_id Order id.
+	 * @param string     $idem_key Idempotency key (release:{order_id}[:n]).
+	 * @param array      $args     user_id, note.
+	 * @param float|null $cap      Restore at most this much in total (part already
+	 *                             returned as refund credit); null = everything.
 	 * @return array|WP_Error|null { row, affected, created }; null when nothing to release.
 	 */
-	public function release_order( int $order_id, string $idem_key, array $args = array() ) {
+	public function release_order( int $order_id, string $idem_key, array $args = array(), ?float $cap = null ) {
 		$existing = $this->db_find_by_idem( $idem_key );
 		if ( $existing ) {
 			return $this->result( $existing, $this->affected_from_meta( $existing ), false );
@@ -360,9 +399,14 @@ class Ledger {
 			$allocation = $this->affected_from_meta( $spend, 'allocated' );
 			$affected   = array();
 			$restored   = 0.0;
+			$per_row    = array();
+			$cap_left   = null === $cap ? null : round( max( 0.0, $cap ), 4 );
 			$now        = $this->now();
 
 			foreach ( $allocation as $row_id => $taken ) {
+				if ( null !== $cap_left && $cap_left <= Money::EPSILON ) {
+					break;
+				}
 				$earn = $this->db_get( (int) $row_id, true );
 				if ( ! $earn ) {
 					continue;
@@ -370,29 +414,35 @@ class Ledger {
 				if ( ! empty( $earn->expires_at ) && $earn->expires_at <= $now ) {
 					continue; // Expired meanwhile — cannot come back.
 				}
-				$new_remaining = round( (float) $earn->remaining + (float) $taken, 4 );
-				$this->db_update_remaining( (int) $row_id, $new_remaining );
-				$affected[] = array(
-					'id'        => (int) $row_id,
-					'remaining' => $new_remaining,
-				);
-				$restored  += (float) $taken;
+				$give = null === $cap_left ? (float) $taken : round( min( (float) $taken, $cap_left ), 4 );
+				if ( null !== $cap_left ) {
+					$cap_left = round( $cap_left - $give, 4 );
+				}
+				$new_remaining            = round( (float) $earn->remaining + $give, 4 );
+				$revision                 = $this->db_update_remaining( (int) $row_id, $new_remaining );
+				$affected[]               = $this->affected_entry( (int) $row_id, $new_remaining, $revision );
+				$per_row[ (int) $row_id ] = $give;
+				$restored                += $give;
 			}
 
+			$meta = array(
+				'released_spend_id' => (int) $spend->id,
+				'allocated'         => null === $cap ? $allocation : $per_row,
+				'restored'          => $restored,
+			);
+			if ( null !== $cap ) {
+				$meta['cap'] = round( $cap, 4 );
+			}
 			$row_args = array(
 				'customer_key' => $spend->customer_key,
 				'user_id'      => $args['user_id'] ?? $spend->user_id,
 				'order_id'     => $order_id,
 				'idem_key'     => $idem_key,
 				'note'         => $args['note'] ?? null,
-				'meta'         => array(
-					'released_spend_id' => (int) $spend->id,
-					'allocated'         => $allocation,
-					'restored'          => $restored,
-				),
+				'meta'         => $meta,
 			);
 
-			$id = $this->db_insert( $this->new_row( $row_args, self::TYPE_REVERSE, abs( (float) $spend->amount ), null ) );
+			$id = $this->db_insert( $this->new_row( $row_args, self::TYPE_REVERSE, $restored, null ) );
 			if ( ! $id ) {
 				$this->db_rollback();
 				$existing = $this->db_find_by_idem( $idem_key );
@@ -443,7 +493,7 @@ class Ledger {
 			}
 
 			$new_remaining = round( (float) $earn->remaining - $take, 4 );
-			$this->db_update_remaining( $earn_row_id, $new_remaining );
+			$revision      = $this->db_update_remaining( $earn_row_id, $new_remaining );
 
 			$row_args = array(
 				'customer_key' => $earn->customer_key,
@@ -466,12 +516,7 @@ class Ledger {
 			$this->db_commit();
 			return $this->result(
 				$this->db_get( $id ),
-				array(
-					array(
-						'id'        => $earn_row_id,
-						'remaining' => $new_remaining,
-					),
-				),
+				array( $this->affected_entry( $earn_row_id, $new_remaining, $revision ) ),
 				true
 			);
 		} catch ( \Throwable $e ) {
@@ -508,8 +553,8 @@ class Ledger {
 
 			$this->db_begin();
 			try {
-				$this->db_update_remaining( (int) $due->id, 0.0 );
-				$id = $this->db_insert(
+				$revision = $this->db_update_remaining( (int) $due->id, 0.0 );
+				$id       = $this->db_insert(
 					$this->new_row(
 						array(
 							'customer_key' => $due->customer_key,
@@ -531,12 +576,7 @@ class Ledger {
 				$this->db_commit();
 				$results[] = $this->result(
 					$this->db_get( $id ),
-					array(
-						array(
-							'id'        => (int) $due->id,
-							'remaining' => 0.0,
-						),
-					),
+					array( $this->affected_entry( (int) $due->id, 0.0, $revision ) ),
 					true
 				);
 			} catch ( \Throwable $e ) {
@@ -607,12 +647,29 @@ class Ledger {
 		$out = array();
 		foreach ( $allocated as $id => $taken ) {
 			$earn  = $this->db_get( (int) $id );
-			$out[] = array(
-				'id'        => (int) $id,
-				'remaining' => $earn ? (float) $earn->remaining : 0.0,
-			);
+			$out[] = $this->affected_entry( (int) $id, $earn ? (float) $earn->remaining : 0.0, $earn->revision ?? null );
 		}
 		return $out;
+	}
+
+	/**
+	 * One affected[] entry. `revision` (the touched row's revision after the
+	 * change) is left out when unknown, so the mirror falls back to applying it.
+	 *
+	 * @param int        $id        Touched row id.
+	 * @param float      $remaining Its remaining after the change.
+	 * @param mixed|null $revision  Its revision after the change.
+	 * @return array { id, remaining[, revision] }
+	 */
+	protected function affected_entry( int $id, float $remaining, $revision ): array {
+		$entry = array(
+			'id'        => $id,
+			'remaining' => $remaining,
+		);
+		if ( null !== $revision && '' !== (string) $revision ) {
+			$entry['revision'] = (string) $revision;
+		}
+		return $entry;
 	}
 
 	/**
@@ -689,6 +746,7 @@ class Ledger {
 			'expires_at'   => ( is_string( $expires_at ) && '' !== $expires_at ) ? $expires_at : null,
 			'idem_key'     => substr( (string) $args['idem_key'], 0, 191 ),
 			'created_at'   => $this->now(),
+			'revision'     => $this->now_revision(),
 		);
 	}
 
@@ -767,25 +825,58 @@ class Ledger {
 	}
 
 	/**
-	 * Update a row's remaining.
+	 * Update a row's remaining and bump its revision.
 	 *
 	 * @param int   $id        Row id.
 	 * @param float $remaining New remaining.
+	 * @return string|null The row's revision after the write.
 	 */
-	protected function db_update_remaining( int $id, float $remaining ): void {
+	protected function db_update_remaining( int $id, float $remaining ): ?string {
 		global $wpdb;
-		$wpdb->update( $this->table, array( 'remaining' => round( $remaining, 4 ) ), array( 'id' => $id ), array( '%f' ), array( '%d' ) );
+		$wpdb->query(
+			$wpdb->prepare(
+				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- table name is $wpdb->prefix + literal.
+				"UPDATE {$this->table} SET remaining = %f, revision = GREATEST(revision + 1, CAST(%s AS UNSIGNED)) WHERE id = %d",
+				round( $remaining, 4 ),
+				$this->now_revision(),
+				$id
+			)
+		);
+		return $this->db_get_revision( $id );
 	}
 
 	/**
-	 * Replace a row's JSON meta.
+	 * Replace a row's JSON meta and bump its revision.
 	 *
 	 * @param int   $id   Row id.
 	 * @param array $meta Meta.
+	 * @return string|null The row's revision after the write.
 	 */
-	protected function db_update_meta( int $id, array $meta ): void {
+	protected function db_update_meta( int $id, array $meta ): ?string {
 		global $wpdb;
-		$wpdb->update( $this->table, array( 'meta' => wp_json_encode( $meta ) ), array( 'id' => $id ), array( '%s' ), array( '%d' ) );
+		$wpdb->query(
+			$wpdb->prepare(
+				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- table name is $wpdb->prefix + literal.
+				"UPDATE {$this->table} SET meta = %s, revision = GREATEST(revision + 1, CAST(%s AS UNSIGNED)) WHERE id = %d",
+				wp_json_encode( $meta ),
+				$this->now_revision(),
+				$id
+			)
+		);
+		return $this->db_get_revision( $id );
+	}
+
+	/**
+	 * A row's current revision.
+	 *
+	 * @param int $id Row id.
+	 * @return string|null
+	 */
+	protected function db_get_revision( int $id ): ?string {
+		global $wpdb;
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- table name is $wpdb->prefix + literal.
+		$revision = $wpdb->get_var( $wpdb->prepare( "SELECT revision FROM {$this->table} WHERE id = %d", $id ) );
+		return null === $revision ? null : (string) $revision;
 	}
 
 	/**
@@ -916,6 +1007,55 @@ class Ledger {
 		}
 		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- table name is $wpdb->prefix + literal.
 		return (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$this->table} WHERE created_at >= %s", $since_utc ) );
+	}
+
+	/**
+	 * Rows at/after a revision, ordered by (revision, id), paged. With
+	 * after_id > 0, rows AT since_revision only count when their id is above it.
+	 *
+	 * @param string $since_revision Digit string.
+	 * @param int    $after_id       Keyset tie-break id.
+	 * @param int    $offset         Offset.
+	 * @param int    $limit          Limit.
+	 * @return object[]
+	 */
+	protected function db_rows_since_revision( string $since_revision, int $after_id, int $offset, int $limit ): array {
+		global $wpdb;
+		$rows = $wpdb->get_results(
+			$wpdb->prepare(
+				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- table name is $wpdb->prefix + literal.
+				"SELECT * FROM {$this->table}
+				WHERE revision > CAST(%s AS UNSIGNED) OR (revision = CAST(%s AS UNSIGNED) AND id > %d)
+				ORDER BY revision ASC, id ASC LIMIT %d OFFSET %d",
+				$since_revision,
+				$since_revision,
+				$after_id,
+				$limit,
+				$offset
+			)
+		);
+		return is_array( $rows ) ? $rows : array();
+	}
+
+	/**
+	 * Count for db_rows_since_revision().
+	 *
+	 * @param string $since_revision Digit string.
+	 * @param int    $after_id       Keyset tie-break id.
+	 * @return int
+	 */
+	protected function db_count_since_revision( string $since_revision, int $after_id ): int {
+		global $wpdb;
+		return (int) $wpdb->get_var(
+			$wpdb->prepare(
+				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- table name is $wpdb->prefix + literal.
+				"SELECT COUNT(*) FROM {$this->table}
+				WHERE revision > CAST(%s AS UNSIGNED) OR (revision = CAST(%s AS UNSIGNED) AND id > %d)",
+				$since_revision,
+				$since_revision,
+				$after_id
+			)
+		);
 	}
 
 	/**

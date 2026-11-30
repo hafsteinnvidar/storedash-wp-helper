@@ -56,25 +56,37 @@ class Credit_Request {
 	 * Store the request.
 	 *
 	 * @param bool              $apply  Whether to apply credit.
-	 * @param string|float|null $amount Requested amount in major units (null = max).
+	 * @param string|float|null $amount Requested amount in major units (null/'' = max, <= 0 = none).
 	 */
 	public static function set( bool $apply, $amount = null ): void {
 		if ( ! function_exists( 'WC' ) || ! WC()->session ) {
 			return;
 		}
-		if ( null !== $amount && '' !== $amount ) {
-			$amount = (float) $amount;
-			$amount = $amount > 0 ? (string) $amount : null;
-		} else {
-			$amount = null;
-		}
 		WC()->session->set(
 			self::SESSION_KEY,
 			array(
 				'apply'  => $apply,
-				'amount' => $amount,
+				'amount' => self::normalize_amount( $amount ),
 			)
 		);
+	}
+
+	/**
+	 * Stored form of a requested amount.
+	 *
+	 * An explicit amount is kept, clamped at 0, so "0" means apply nothing;
+	 * only null/'' means "as much as allowed" (audit 2026-11-30 CI-3).
+	 *
+	 * Pure function — unit tested.
+	 *
+	 * @param string|float|null $amount Requested amount in major units.
+	 * @return string|null
+	 */
+	public static function normalize_amount( $amount ) {
+		if ( null === $amount || '' === $amount ) {
+			return null;
+		}
+		return (string) max( 0.0, (float) $amount );
 	}
 
 	/**

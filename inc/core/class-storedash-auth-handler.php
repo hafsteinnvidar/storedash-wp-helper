@@ -47,6 +47,20 @@ class StoreDash_Auth_Handler {
 	private static $authenticated_here = false;
 
 	/**
+	 * Whether THIS handler (consumer-key auth) set the current user.
+	 *
+	 * Lets customer-only routes (credit/me) refuse a consumer-key identity:
+	 * when a customer token fails, WP_REST_Server re-resolves the user and a
+	 * Basic consumer key sent alongside it would otherwise answer as the key
+	 * owner (store-credit audit 2026-11-30 MF-6).
+	 *
+	 * @return bool
+	 */
+	public static function authenticated_here(): bool {
+		return self::$authenticated_here;
+	}
+
+	/**
 	 * Get singleton instance
 	 */
 	public static function instance() {

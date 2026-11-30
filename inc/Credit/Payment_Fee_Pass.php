@@ -28,7 +28,8 @@
  * and the order total recomputed, so order VAT == the same order paid without
  * them and the fee line == what the ledger consumed. When the fees exceed the
  * order (items removed in admin) the last ones shrink and
- * `storedash_payment_fees_adjusted` fires so the card ledger re-syncs.
+ * `storedash_payment_fees_adjusted` (gift cards) / `storedash_credit_fee_adjusted`
+ * (Rewards credit) fire so the ledgers re-sync.
  *
  * Shared by both modules — one pass, one filter, claims in fee order.
  *
@@ -319,8 +320,9 @@ class Payment_Fee_Pass {
 			$decimals
 		);
 
-		$retaxed  = false;
-		$adjusted = false;
+		$retaxed         = false;
+		$adjusted        = false;
+		$credit_adjusted = false;
 		foreach ( $ours as $key => $entry ) {
 			$total = $result['fees'][ $key ];
 			if ( abs( (float) $entry['item']->get_total_tax() ) > 0.000001 ) {
@@ -335,6 +337,9 @@ class Payment_Fee_Pass {
 			if ( (int) $entry['item']->get_meta( '_storedash_gift_card_id', true ) > 0 && abs( $entry['total'] - $total ) > 0.000001 ) {
 				$adjusted = true;
 			}
+			if ( '1' === (string) $entry['item']->get_meta( '_storedash_credit_fee', true ) && abs( $entry['total'] - $total ) > 0.000001 ) {
+				$credit_adjusted = true;
+			}
 		}
 		if ( $retaxed && method_exists( $order, 'update_taxes' ) ) {
 			$order->update_taxes(); // Order tax lines must not keep the removed fee VAT.
@@ -343,6 +348,9 @@ class Payment_Fee_Pass {
 
 		if ( $adjusted ) {
 			$this->fees_adjusted( $order );
+		}
+		if ( $credit_adjusted ) {
+			$this->credit_fee_adjusted( $order );
 		}
 	}
 
@@ -355,6 +363,19 @@ class Payment_Fee_Pass {
 	protected function fees_adjusted( $order ): void {
 		if ( function_exists( 'do_action' ) ) {
 			do_action( 'storedash_payment_fees_adjusted', $order );
+		}
+	}
+
+	/**
+	 * The Rewards credit fee line total changed: let the credit ledger re-sync
+	 * (`Spend_Handler::on_fees_adjusted`). Separate from the gift card action so
+	 * card listeners never see credit-only changes.
+	 *
+	 * @param object $order WC_Order (or WC_Order_Refund — listeners must check).
+	 */
+	protected function credit_fee_adjusted( $order ): void {
+		if ( function_exists( 'do_action' ) ) {
+			do_action( 'storedash_credit_fee_adjusted', $order );
 		}
 	}
 

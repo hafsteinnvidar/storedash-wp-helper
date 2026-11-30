@@ -227,8 +227,11 @@ class StoreDash_Customer_Auth_Bridge {
 			return false;
 		}
 
-		// The credit route's permission_callback is is_user_logged_in();
-		// consumer-key auth (priority 20) still wins when present.
+		// The credit route's permission_callback is is_user_logged_in(). A
+		// consumer key sent alongside a failed token can still set the user
+		// (the key owner) when WP_REST_Server re-resolves it, so
+		// Credit_Balance_Controller::me() refuses any identity that
+		// StoreDash_Auth_Handler::authenticated_here() set (audit 2026-11-30 MF-6).
 		return self::route_allowed( $route );
 	}
 

@@ -14,6 +14,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 use StoreDash\Credit\Credit_Webhook;
 use StoreDash\Credit\Ledger;
+use StoreDash\Credit\Money;
 use WP_REST_Request;
 
 /**
@@ -37,7 +38,9 @@ class Credit_Grant_Controller extends Abstract_Credit_Controller {
 			return $key;
 		}
 
-		$amount = isset( $data['amount'] ) ? (float) $data['amount'] : 0.0;
+		// Round to store price decimals like every other credit source, so no
+		// unspendable sub-unit residue is ever granted (audit 2026-11-30 CI-2).
+		$amount = isset( $data['amount'] ) ? Money::round( (float) $data['amount'], 'nearest', wc_get_price_decimals() ) : 0.0;
 		if ( $amount <= 0 ) {
 			return $this->error( 'storedash_credit_invalid_amount', 'amount must be greater than zero' );
 		}
@@ -97,6 +100,11 @@ class Credit_Grant_Controller extends Abstract_Credit_Controller {
 		if ( $amount >= 0 ) {
 			return $this->error( 'storedash_credit_invalid_amount', 'amount must be negative' );
 		}
+		// Round to store price decimals like grant() (audit 2026-11-30 CI-2).
+		$abs_amount = Money::round( abs( $amount ), 'nearest', wc_get_price_decimals() );
+		if ( $abs_amount <= 0 ) {
+			return $this->error( 'storedash_credit_invalid_amount', 'amount rounds to zero at the store price decimals' );
+		}
 
 		$idem = isset( $data['idem_key'] ) ? trim( (string) $data['idem_key'] ) : '';
 		if ( '' === $idem ) {
@@ -108,9 +116,17 @@ class Credit_Grant_Controller extends Abstract_Credit_Controller {
 			return $this->error( 'storedash_credit_missing_note', 'note is required' );
 		}
 
+		// Replay of an adjust that already ran: return the original row before
+		// the balance pre-check, which would 409 once the first run zeroed it
+		// (audit 2026-11-30 CI-33). No webhook — it went out the first time.
+		$existing = $this->ledger->find_by_idem( 'adjust:' . $idem );
+		if ( $existing ) {
+			return rest_ensure_response( array( 'row' => $this->format_row( $existing ) ) );
+		}
+
 		// Cap at the balance so an adjust can never push a customer negative.
 		$balance = $this->ledger->balance( $key );
-		$take    = min( abs( $amount ), $balance );
+		$take    = min( $abs_amount, $balance );
 		if ( $take <= 0 ) {
 			return $this->error( 'storedash_credit_insufficient', 'Customer has no rewards credit to adjust', 409 );
 		}

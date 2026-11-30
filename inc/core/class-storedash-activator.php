@@ -450,13 +450,15 @@ class StoreDash_Activator {
             expires_at datetime DEFAULT NULL,
             idem_key varchar(191) NOT NULL,
             created_at datetime NOT NULL,
+            revision bigint(20) unsigned NOT NULL DEFAULT 0,
             PRIMARY KEY  (id),
             UNIQUE KEY idx_idem_key (idem_key),
             KEY idx_customer_key (customer_key),
             KEY idx_order_id (order_id),
             KEY idx_refund_id (refund_id),
             KEY idx_expires_at (expires_at),
-            KEY idx_created_at (created_at)
+            KEY idx_created_at (created_at),
+            KEY idx_revision (revision,id)
         ) $charset_collate;";
 
 		$sql_rules = "CREATE TABLE {$rules_table} (
@@ -481,6 +483,21 @@ class StoreDash_Activator {
 		dbDelta( $sql_ledger );
 		if ( ! empty( $wpdb->last_error ) ) {
 			self::log( 'Database error during credit ledger table creation: ' . $wpdb->last_error, 'error' );
+		}
+
+		// Credit db 1.1.0: `revision` (per-row monotonic, UNIX microseconds) for
+		// the Storedash mirror's stale-write guard + the credit/ledger
+		// since_revision feed. dbDelta adds the column (DEFAULT 0); rows that
+		// predate it get their created_at in microseconds, once. TIMESTAMPDIFF
+		// reads created_at as the UTC literal it is (no session time zone).
+		if ( version_compare( get_option( 'storedash_credit_db_version', '1.0.0' ), '1.1.0', '<' ) ) {
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- table name is $wpdb->prefix + literal.
+			$wpdb->query( "UPDATE {$ledger_table} SET revision = TIMESTAMPDIFF(MICROSECOND, '1970-01-01 00:00:00', created_at) WHERE revision = 0" );
+			if ( empty( $wpdb->last_error ) ) {
+				update_option( 'storedash_credit_db_version', '1.1.0', false );
+			} else {
+				self::log( 'Database error during credit ledger revision backfill: ' . $wpdb->last_error, 'error' );
+			}
 		}
 
 		dbDelta( $sql_rules );

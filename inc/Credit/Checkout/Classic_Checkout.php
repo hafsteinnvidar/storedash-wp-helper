@@ -89,7 +89,7 @@ class Classic_Checkout {
 							/* translators: 1: amount, 2: date */
 							esc_html__( '%1$s expires %2$s', 'storedash' ),
 							wp_kses_post( wc_price( $state['expiring_next']['amount'], array( 'currency' => $currency ) ) ),
-							esc_html( date_i18n( get_option( 'date_format' ), strtotime( $state['expiring_next']['at'] . ' UTC' ) ) )
+							esc_html( wp_date( get_option( 'date_format' ), strtotime( $state['expiring_next']['at'] . ' UTC' ) ) )
 						);
 						?>
 					</small>

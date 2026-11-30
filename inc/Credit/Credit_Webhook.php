@@ -4,7 +4,9 @@
  *
  * Fired after every ledger write so Storedash can mirror the ledger. Signed
  * exactly like the cart webhooks: hex HMAC-SHA256 over the exact JSON bytes
- * with the store's webhook secret, in `X-WooDash-Signature`. Fire-and-forget.
+ * with the store's webhook secret, in `X-WooDash-Signature`. Fire-and-forget:
+ * a lost delivery is repaired by storedash-sync's reconcile job, which pages
+ * GET credit/ledger?since_revision= and upserts through the same mirror path.
  *
  * @package StoreDash\Credit
  * @since   1.17.0
@@ -48,7 +50,7 @@ class Credit_Webhook {
 	 *
 	 * @param string $event    Logical event (earned|spent|reversed|expired|granted|adjusted|released).
 	 * @param object $row      Ledger row (DB object).
-	 * @param array  $affected Earn rows whose `remaining` changed: [{id, remaining}].
+	 * @param array  $affected Earn rows whose `remaining` changed: [{id, remaining, revision}].
 	 * @return bool Whether a request was dispatched.
 	 */
 	public static function send( string $event, $row, array $affected = array() ): bool {
@@ -69,10 +71,14 @@ class Credit_Webhook {
 			if ( ! isset( $item['id'] ) ) {
 				continue;
 			}
-			$affected_out[] = array(
+			$entry = array(
 				'id'        => (int) $item['id'],
 				'remaining' => Money::to_decimal_string( $item['remaining'] ?? 0, $decimals ),
 			);
+			if ( isset( $item['revision'] ) && '' !== (string) $item['revision'] ) {
+				$entry['revision'] = (string) $item['revision']; // Mirror's stale-write guard.
+			}
+			$affected_out[] = $entry;
 		}
 
 		$payload = array(

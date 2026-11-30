@@ -106,7 +106,7 @@ class Money {
 	 * @return array
 	 */
 	public static function format_row( $row, string $store_id, int $decimals ): array {
-		return array(
+		$out = array(
 			'id'             => (int) $row->id,
 			'store_id'       => $store_id,
 			'customer_email' => (string) $row->customer_key,
@@ -122,6 +122,12 @@ class Money {
 			'expires_at'     => self::to_iso( $row->expires_at ?? null ),
 			'created_at'     => self::to_iso( $row->created_at ?? null ),
 		);
+		// Per-row monotonic revision (digit string; JSON numbers lose precision
+		// in some consumers). Absent when the row predates the column.
+		if ( isset( $row->revision ) && '' !== (string) $row->revision ) {
+			$out['revision'] = (string) $row->revision;
+		}
+		return $out;
 	}
 
 	/**

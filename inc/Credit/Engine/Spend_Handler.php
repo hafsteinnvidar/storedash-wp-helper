@@ -73,6 +73,13 @@ class Spend_Handler {
 	protected $is_processing = false;
 
 	/**
+	 * Re-entrancy guard for on_fees_adjusted.
+	 *
+	 * @var bool
+	 */
+	protected $is_resyncing = false;
+
+	/**
 	 * Constructor.
 	 *
 	 * @param Ledger|null      $ledger      Ledger.
@@ -94,6 +101,7 @@ class Spend_Handler {
 		add_action( 'woocommerce_checkout_order_processed', array( $this, 'on_classic_order_processed' ), 10, 3 );
 		add_action( 'woocommerce_store_api_checkout_order_processed', array( $this, 'on_store_api_order_processed' ), 10, 1 );
 		add_action( 'woocommerce_order_status_changed', array( $this, 'on_status_changed' ), 10, 4 );
+		add_action( 'storedash_credit_fee_adjusted', array( $this, 'on_fees_adjusted' ), 10, 1 );
 	}
 
 	/**
@@ -320,6 +328,12 @@ class Spend_Handler {
 	public function on_classic_order_processed( $order_id, $posted, $order ): void {
 		$order = $order instanceof \WC_Order ? $order : wc_get_order( $order_id );
 		if ( $order instanceof \WC_Order ) {
+			// WC_Checkout resumes a failed order without a status change. Mirror the
+			// Store API (update_status('pending') first) so the failed → pending
+			// re-reserve runs and a later decline is a real change that releases.
+			if ( $order->has_status( 'failed' ) && self::fee_amount_on_order( $order ) > 0 ) {
+				$order->update_status( 'pending' );
+			}
 			$this->reserve( $order, 'spend:' . $order->get_id() );
 		}
 	}
@@ -351,6 +365,11 @@ class Spend_Handler {
 		}
 		if ( '' !== (string) $order->get_meta( self::META_SPEND_ID, true ) && '1' !== (string) $order->get_meta( self::META_RELEASED, true ) ) {
 			return; // Already reserved.
+		}
+		if ( '' !== (string) $order->get_meta( self::META_SPEND_ID, true ) ) {
+			// Released earlier: never replay a used key (consume() would return the
+			// released row with created=false and spend nothing).
+			$idem_key = 'spend:' . $order->get_id() . ':' . ( $this->spend_attempts( $order ) + 1 );
 		}
 
 		// Account email for registered customers (never the typed billing email).
@@ -432,6 +451,17 @@ class Spend_Handler {
 			return;
 		}
 
+		// A fully credit-paid order (total 0) can only be refunded for 0, so
+		// Refund_Handler never runs: the Refunded status returns the credit.
+		// Positive totals are left to Refund_Handler::refund_as_credit.
+		if ( 'refunded' === $to && (float) $order->get_total() <= 0 ) {
+			$settings = Settings::get();
+			if ( ! empty( $settings['refund_credit_as_credit'] ) ) {
+				$this->release( $order );
+			}
+			return;
+		}
+
 		if ( in_array( $from, array( 'cancelled', 'failed' ), true )
 			&& in_array( $to, array( 'pending', 'on-hold', 'processing', 'completed' ), true )
 			&& '1' === (string) $order->get_meta( self::META_RELEASED, true ) ) {
@@ -443,6 +473,40 @@ class Spend_Handler {
 				// order note + log tell the merchant to sort it out by hand.
 				\StoreDash_Helpers::log_message( 'Rewards credit re-reserve failed after payment retry: ' . $e->getMessage(), 'error', array( 'order_id' => $order->get_id() ) );
 			}
+		}
+	}
+
+	/**
+	 * Recalculate shrank the credit fee line (Payment_Fee_Pass): release the old
+	 * spend and re-reserve the new amount so the ledger matches the fee line.
+	 *
+	 * @param object $order WC_Order (or WC_Order_Refund — ignored).
+	 */
+	public function on_fees_adjusted( $order ): void {
+		if ( ! $order instanceof \WC_Order || $order instanceof \WC_Order_Refund || $this->is_resyncing ) {
+			return;
+		}
+		if ( '' === (string) $order->get_meta( self::META_SPEND_ID, true ) || '1' === (string) $order->get_meta( self::META_RELEASED, true ) ) {
+			return; // Nothing held: checkout spends the new amount.
+		}
+		$target = self::fee_amount_on_order( $order );
+		if ( abs( $target - (float) $order->get_meta( self::META_APPLIED, true ) ) <= Money::EPSILON ) {
+			return;
+		}
+		if ( $this->ledger->refunded_as_credit_total( $order->get_id() ) > Money::EPSILON ) {
+			return; // Refund credit is tied to the old spend; a re-spend would double-count it.
+		}
+
+		$this->is_resyncing = true;
+		try {
+			$this->release( $order );
+			if ( $target > 0 && '1' === (string) $order->get_meta( self::META_RELEASED, true ) ) {
+				$this->reserve( $order, 'spend:' . $order->get_id() . ':' . ( $this->spend_attempts( $order ) + 1 ) );
+			}
+		} catch ( \Exception $e ) {
+			\StoreDash_Helpers::log_message( 'Rewards credit re-sync after recalculation failed: ' . $e->getMessage(), 'error', array( 'order_id' => $order->get_id() ) );
+		} finally {
+			$this->is_resyncing = false;
 		}
 	}
 
@@ -459,9 +523,24 @@ class Spend_Handler {
 			return;
 		}
 
+		// Part (or all) of the spend may already be back as refund credit
+		// (Refund_Handler::refund_as_credit): return at most applied minus that.
+		$applied = (float) $order->get_meta( self::META_APPLIED, true );
+		$already = $this->ledger->refunded_as_credit_total( $order->get_id() );
+		$cap     = null;
+		if ( $already > Money::EPSILON ) {
+			if ( $already >= $applied - Money::EPSILON ) {
+				$order->update_meta_data( self::META_RELEASED, '1' );
+				$order->add_order_note( __( 'Rewards credit was already returned to the customer via refund; nothing more to release.', 'storedash' ) );
+				$order->save();
+				return;
+			}
+			$cap = $applied - $already;
+		}
+
 		$attempt = $this->spend_attempts( $order );
 		$idem    = 'release:' . $order->get_id() . ( $attempt > 1 ? ':' . $attempt : '' );
-		$result  = $this->ledger->release_order( $order->get_id(), $idem, array( 'user_id' => $order->get_customer_id() ? (int) $order->get_customer_id() : null ) );
+		$result  = $this->ledger->release_order( $order->get_id(), $idem, array( 'user_id' => $order->get_customer_id() ? (int) $order->get_customer_id() : null ), $cap );
 
 		if ( null === $result ) {
 			return;

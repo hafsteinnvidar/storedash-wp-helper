@@ -6,7 +6,7 @@ Tested up to: 7.1
 Requires PHP: 7.4
 WC requires at least: 6.0.0
 WC tested up to: 10.9
-Stable tag: 1.35.0
+Stable tag: 1.36.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -142,6 +142,15 @@ Your use of these services is subject to the Storedash Terms of Service
 (https://storedash.app/privacy).
 
 == Changelog ==
+
+= 1.36.0 =
+* Rewards credit: a shopper's own credit page no longer falls back to the shop owner's account when the shopper's login has expired.
+* Rewards credit: fixed cases where credit could be spent, returned or earned twice (retrying a failed card payment, cancelling after a refund, a new billing email on a first-order bonus).
+* Rewards credit: refunds made before credit is earned now lower the earned amount, and cancelling an order takes back the credit it earned.
+* Rewards credit: editing an order so the credit line shrinks now gives the difference back to the customer.
+* Rewards credit: typing 0 in the credit box now applies no credit, granted amounts are rounded to the shop's currency, and expiry dates show in the shop's time zone.
+* Rewards credit: a rules sync that fails part-way now keeps the old rules and reports an error.
+* Rewards credit: ledger rows now carry a revision so Storedash can repair its copy of the ledger.
 
 = 1.35.0 =
 * Discounts: sale badges drawn by WooLentor (ShopLentor) product widgets now show the real discount percentage. Before, a product discounted by Storedash could show "0%".

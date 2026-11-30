@@ -57,6 +57,10 @@ class Credit_Sync_Controller extends Abstract_Credit_Controller {
 
 		Settings::save( $data['settings'] );
 		$count = $this->rules->replace_all( $rules );
+		if ( is_wp_error( $count ) ) {
+			// Rules rolled back; non-2xx so woo-dash marks the push failed (CI-6).
+			return $this->error( $count->get_error_code(), $count->get_error_message(), 500 );
+		}
 
 		\StoreDash_Helpers::debug_log( 'Rewards credit synced', array( 'rules' => $count ) );
 

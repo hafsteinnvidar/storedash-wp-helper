@@ -33,6 +33,8 @@ class Memory_Ledger extends Ledger {
 	public $commits = 0;
 	/** @var int */
 	public $rollbacks = 0;
+	/** @var string|null Pinned revision clock (UNIX µs); null = real clock. */
+	public $revision_clock = null;
 
 	public function __construct() {
 		parent::__construct( 'ISK' );
@@ -40,6 +42,17 @@ class Memory_Ledger extends Ledger {
 
 	protected function now(): string {
 		return $this->now;
+	}
+
+	protected function now_revision(): string {
+		return null !== $this->revision_clock ? $this->revision_clock : parent::now_revision();
+	}
+
+	/** GREATEST(revision + 1, now_µs), as the SQL does. */
+	private function bump_revision( int $id ): string {
+		$next                          = max( (int) $this->rows[ $id ]->revision + 1, (int) $this->now_revision() );
+		$this->rows[ $id ]->revision = (string) $next;
+		return $this->rows[ $id ]->revision;
 	}
 
 	protected function db_find_by_idem( string $idem_key ) {
@@ -67,12 +80,14 @@ class Memory_Ledger extends Ledger {
 		return $id;
 	}
 
-	protected function db_update_remaining( int $id, float $remaining ): void {
+	protected function db_update_remaining( int $id, float $remaining ): ?string {
 		$this->rows[ $id ]->remaining = round( $remaining, 4 );
+		return $this->bump_revision( $id );
 	}
 
-	protected function db_update_meta( int $id, array $meta ): void {
+	protected function db_update_meta( int $id, array $meta ): ?string {
 		$this->rows[ $id ]->meta = json_encode( $meta );
+		return $this->bump_revision( $id );
 	}
 
 	private function is_open( $row, string $now ): bool {
@@ -146,6 +161,28 @@ class Memory_Ledger extends Ledger {
 
 	protected function db_count_since( string $since_utc ): int {
 		return count( $this->db_rows_since( $since_utc, 0, PHP_INT_MAX ) );
+	}
+
+	protected function db_rows_since_revision( string $since_revision, int $after_id, int $offset, int $limit ): array {
+		$since = (int) $since_revision;
+		$out   = array();
+		foreach ( $this->rows as $row ) {
+			$rev = (int) $row->revision;
+			if ( $rev > $since || ( $rev === $since && (int) $row->id > $after_id ) ) {
+				$out[] = clone $row;
+			}
+		}
+		usort(
+			$out,
+			static function ( $a, $b ) {
+				return array( (int) $a->revision, (int) $a->id ) <=> array( (int) $b->revision, (int) $b->id );
+			}
+		);
+		return array_slice( $out, $offset, $limit );
+	}
+
+	protected function db_count_since_revision( string $since_revision, int $after_id ): int {
+		return count( $this->db_rows_since_revision( $since_revision, $after_id, 0, PHP_INT_MAX ) );
 	}
 
 	protected function db_spend_rows_for_order( int $order_id ): array {
@@ -227,6 +264,22 @@ class LedgerTest extends TestCase {
 		return $result['row'];
 	}
 
+	/**
+	 * affected[] without the revision key (revisions are asserted separately).
+	 *
+	 * @param array $affected Affected entries.
+	 * @return array [{id, remaining}]
+	 */
+	private function id_remaining( array $affected ): array {
+		return array_map(
+			static function ( $entry ) {
+				unset( $entry['revision'] );
+				return $entry;
+			},
+			$affected
+		);
+	}
+
 	// ── add_credit ─────────────────────────────────────────────────────
 
 	public function test_add_credit_sets_remaining_and_is_idempotent(): void {
@@ -303,7 +356,7 @@ class LedgerTest extends TestCase {
 				array( 'id' => $soon->id, 'remaining' => 0.0 ),
 				array( 'id' => $late->id, 'remaining' => 50.0 ),
 			),
-			$result['affected']
+			$this->id_remaining( $result['affected'] )
 		);
 		$this->assertSame( 100.0, (float) $this->ledger->rows[ $never->id ]->remaining, 'never-expiring credit is consumed last' );
 		$this->assertSame( 100.0, (float) $this->ledger->rows[ $expired->id ]->remaining, 'expired credit is never consumed' );
@@ -323,7 +376,7 @@ class LedgerTest extends TestCase {
 		$this->assertFalse( $second['created'] );
 		$this->assertSame( $first['row']->id, $second['row']->id );
 		$this->assertSame( 60.0, $this->ledger->balance( 'a@b.is' ), 'replay must not consume twice' );
-		$this->assertSame( array( array( 'id' => 1, 'remaining' => 60.0 ) ), $second['affected'] );
+		$this->assertSame( array( array( 'id' => 1, 'remaining' => 60.0 ) ), $this->id_remaining( $second['affected'] ) );
 	}
 
 	public function test_consume_rejects_insufficient_balance_and_rolls_back(): void {
@@ -387,7 +440,7 @@ class LedgerTest extends TestCase {
 				array( 'id' => $a->id, 'remaining' => 30.0 ),
 				array( 'id' => $b->id, 'remaining' => 50.0 ),
 			),
-			$first['affected']
+			$this->id_remaining( $first['affected'] )
 		);
 		$this->assertSame( 80.0, $this->ledger->balance( 'a@b.is' ) );
 
@@ -415,8 +468,62 @@ class LedgerTest extends TestCase {
 
 		$this->assertTrue( $result['created'] );
 		$this->assertSame( array(), $result['affected'] );
+		$this->assertSame( 0.0, (float) $result['row']->amount, 'release row = what was actually restored' );
 		$this->assertSame( 0.0, (float) $this->ledger->rows[ $a->id ]->remaining );
 		$this->assertSame( 0.0, $this->ledger->balance( 'a@b.is' ) );
+		$this->assertNull( $this->ledger->release_order( 5, 'release:5:2' ), 'zero row still marks the spend released' );
+	}
+
+	public function test_release_amount_counts_only_the_unexpired_part(): void {
+		$this->earn( 'earn:a', 30, '2026-09-11 13:00:00', '2026-01-01 00:00:00' ); // expires in one hour
+		$this->earn( 'earn:b', 50, null, '2026-02-01 00:00:00' );
+		$this->ledger->consume( 'a@b.is', 60, array( 'idem_key' => 'spend:6', 'order_id' => 6 ) );
+
+		$this->ledger->now = '2026-09-12 00:00:00';
+		$result            = $this->ledger->release_order( 6, 'release:6' );
+
+		$this->assertSame( 30.0, (float) $result['row']->amount );
+		$this->assertSame( 50.0, $this->ledger->balance( 'a@b.is' ) );
+	}
+
+	public function test_release_with_cap_restores_only_the_cap(): void {
+		$a = $this->earn( 'earn:a', 30, '2026-12-01 00:00:00', '2026-01-01 00:00:00' );
+		$b = $this->earn( 'earn:b', 50, null, '2026-02-01 00:00:00' );
+		$this->ledger->consume( 'a@b.is', 60, array( 'idem_key' => 'spend:8', 'order_id' => 8 ) );
+
+		$result = $this->ledger->release_order( 8, 'release:8', array(), 40.0 );
+
+		$this->assertTrue( $result['created'] );
+		$this->assertSame( 40.0, (float) $result['row']->amount );
+		$this->assertNull( $result['row']->remaining );
+		$this->assertSame( 60.0, $this->ledger->balance( 'a@b.is' ), '20 left + 40 restored' );
+		$this->assertSame( 30.0, (float) $this->ledger->rows[ $a->id ]->remaining );
+		$this->assertSame( 30.0, (float) $this->ledger->rows[ $b->id ]->remaining );
+		$meta = json_decode( $result['row']->meta, true );
+		$this->assertEquals( array( $a->id => 30.0, $b->id => 10.0 ), $meta['allocated'] );
+		$this->assertEquals( 40.0, $meta['cap'] );
+		$this->assertNull( $this->ledger->release_order( 8, 'release:8:2' ), 'spend marked released' );
+	}
+
+	public function test_refund_half_as_credit_then_release_returns_exactly_applied(): void {
+		$this->earn( 'earn:a', 100 );
+		$this->ledger->consume( 'a@b.is', 80, array( 'idem_key' => 'spend:9', 'order_id' => 9 ) );
+		$this->ledger->add_credit(
+			array(
+				'customer_key' => 'a@b.is',
+				'idem_key'     => 'refund_credit:901',
+				'amount'       => 40,
+				'type'         => Ledger::TYPE_REVERSE,
+				'order_id'     => 9,
+			)
+		);
+		$already = $this->ledger->refunded_as_credit_total( 9 );
+		$this->assertSame( 40.0, $already );
+
+		$result = $this->ledger->release_order( 9, 'release:9', array(), 80 - $already );
+
+		$this->assertSame( 40.0, (float) $result['row']->amount );
+		$this->assertSame( 100.0, $this->ledger->balance( 'a@b.is' ), 'refund 40 + release 40 == applied 80' );
 	}
 
 	public function test_release_without_spend_returns_null(): void {
@@ -433,7 +540,7 @@ class LedgerTest extends TestCase {
 		$this->assertTrue( $result['created'] );
 		$this->assertSame( -30.0, (float) $result['row']->amount, 'only the unspent 30 can be clawed back' );
 		$this->assertSame( 900, (int) $result['row']->refund_id );
-		$this->assertSame( array( array( 'id' => $earn->id, 'remaining' => 0.0 ) ), $result['affected'] );
+		$this->assertSame( array( array( 'id' => $earn->id, 'remaining' => 0.0 ) ), $this->id_remaining( $result['affected'] ) );
 		$this->assertSame( 0.0, $this->ledger->balance( 'a@b.is' ) );
 
 		$again = $this->ledger->reverse_earn( $earn->id, 50, 'reverse:r1' );
@@ -456,7 +563,7 @@ class LedgerTest extends TestCase {
 		$this->assertSame( Ledger::TYPE_EXPIRE, $results[0]['row']->type );
 		$this->assertSame( -40.0, (float) $results[0]['row']->amount );
 		$this->assertSame( 'expire:' . $old->id, $results[0]['row']->idem_key );
-		$this->assertSame( array( array( 'id' => $old->id, 'remaining' => 0.0 ) ), $results[0]['affected'] );
+		$this->assertSame( array( array( 'id' => $old->id, 'remaining' => 0.0 ) ), $this->id_remaining( $results[0]['affected'] ) );
 		$this->assertSame( 0.0, (float) $this->ledger->rows[ $old->id ]->remaining );
 		$this->assertSame( 60.0, (float) $this->ledger->rows[ $new->id ]->remaining );
 
@@ -496,5 +603,145 @@ class LedgerTest extends TestCase {
 
 		$this->assertSame( 0.0, $this->ledger->balance( '' ) );
 		$this->assertSame( 'a@b.is', Ledger::customer_key( '  A@B.is ' ) );
+	}
+
+	// ── CI-31: per-row revision (mirror stale-write guard + reconcile feed) ──
+
+	/**
+	 * Revision of the stored row.
+	 *
+	 * @param int $id Row id.
+	 * @return int
+	 */
+	private function rev( int $id ): int {
+		return (int) $this->ledger->rows[ $id ]->revision;
+	}
+
+	/**
+	 * The affected[] entry for a row id.
+	 *
+	 * @param array $affected Affected entries.
+	 * @param int   $id       Row id.
+	 * @return array
+	 */
+	private function affected_for( array $affected, int $id ): array {
+		foreach ( $affected as $entry ) {
+			if ( $entry['id'] === $id ) {
+				return $entry;
+			}
+		}
+		$this->fail( "row {$id} not in affected[]" );
+	}
+
+	public function test_ci31_every_write_path_raises_the_row_revision_even_with_a_stuck_or_backward_clock(): void {
+		$this->ledger->revision_clock = '1000';
+		$a = $this->earn( 'earn:a', 100, '2026-12-01 00:00:00', '2026-01-01 00:00:00' );
+		$b = $this->earn( 'earn:b', 100, null, '2026-02-01 00:00:00' );
+		$this->assertSame( '1000', $this->ledger->rows[ $a->id ]->revision, 'insert stamps the clock' );
+		$this->assertSame( '1000', $this->ledger->rows[ $b->id ]->revision );
+
+		// consume (clock stuck): +1 per write, reported on each affected entry.
+		$spend = $this->ledger->consume( 'a@b.is', 150, array( 'idem_key' => 'spend:1', 'order_id' => 1 ) );
+		$this->assertSame( 1001, $this->rev( $a->id ) );
+		$this->assertSame( 1001, $this->rev( $b->id ) );
+		$this->assertSame( '1001', $this->affected_for( $spend['affected'], $a->id )['revision'] );
+		$this->assertSame( '1001', $this->affected_for( $spend['affected'], $b->id )['revision'] );
+		$this->assertSame( '1000', (string) $spend['row']->revision, 'the new spend row is stamped on insert' );
+
+		// Idempotent replay reports the live revision, never a stale one.
+		$replay = $this->ledger->consume( 'a@b.is', 150, array( 'idem_key' => 'spend:1', 'order_id' => 1 ) );
+		$this->assertSame( '1001', $this->affected_for( $replay['affected'], $a->id )['revision'] );
+
+		// release (clock went BACKWARD): still strictly increasing; the spend
+		// row's meta.released write bumps the spend row too.
+		$this->ledger->revision_clock = '500';
+		$spend_before                 = $this->rev( (int) $spend['row']->id );
+		$release                      = $this->ledger->release_order( 1, 'release:1' );
+		$this->assertSame( 1002, $this->rev( $a->id ) );
+		$this->assertSame( 1002, $this->rev( $b->id ) );
+		$this->assertSame( '1002', $this->affected_for( $release['affected'], $b->id )['revision'] );
+		$this->assertGreaterThan( $spend_before, $this->rev( (int) $spend['row']->id ), 'meta.released bumps the spend row' );
+
+		// reverse_earn (clock jumps forward): takes the clock.
+		$this->ledger->revision_clock = '9000';
+		$reverse                      = $this->ledger->reverse_earn( $b->id, 10, 'reverse:r1' );
+		$this->assertSame( 9000, $this->rev( $b->id ) );
+		$this->assertSame( '9000', $reverse['affected'][0]['revision'] );
+
+		// expire_due (a was at 1002; the clock is ahead, so it takes the clock).
+		$this->ledger->now = '2026-12-02 00:00:00';
+		$expired           = $this->ledger->expire_due();
+		$this->assertCount( 1, $expired );
+		$this->assertSame( 9000, $this->rev( $a->id ) );
+		$this->assertSame( '9000', $expired[0]['affected'][0]['revision'] );
+
+		// add_credit (manual / refund-as-credit) stamps its own row.
+		$this->ledger->revision_clock = '9500';
+		$grant                        = $this->ledger->add_credit(
+			array(
+				'customer_key' => 'a@b.is',
+				'idem_key'     => 'grant:1',
+				'amount'       => 5,
+				'type'         => Ledger::TYPE_MANUAL,
+			)
+		);
+		$this->assertSame( '9500', (string) $grant['row']->revision );
+	}
+
+	public function test_ci31_feed_since_revision_returns_changed_rows_in_revision_order_with_keyset(): void {
+		$this->ledger->revision_clock = '1000';
+		$a                            = $this->earn( 'earn:a', 100, null, '2026-01-01 00:00:00' );
+		$this->ledger->revision_clock = '2000';
+		$b                            = $this->earn( 'earn:b', 100, null, '2026-02-01 00:00:00' );
+		$this->ledger->revision_clock = '3000';
+		$c                            = $this->earn( 'earn:c', 100, null, '2026-03-01 00:00:00' );
+
+		// An OLD row changes later: created_at mode would never return it again.
+		$this->ledger->revision_clock = '4000';
+		$spend                        = $this->ledger->consume( 'a@b.is', 30, array( 'idem_key' => 'spend:2' ) );
+		$this->assertSame( 4000, $this->rev( $a->id ) );
+
+		$feed = $this->ledger->feed_since_revision( '3500', 0, 1, 500 );
+		$this->assertSame( 2, $feed['total'] );
+		$this->assertSame(
+			array( $a->id, (int) $spend['row']->id ),
+			array_map( 'intval', array_column( $feed['rows'], 'id' ) ),
+			'changed earn row + new spend row, ordered by (revision, id)'
+		);
+		$this->assertSame( 70.0, (float) $feed['rows'][0]->remaining, 'feed carries the current remaining' );
+
+		// '0' = everything; keyset after (4000, a) leaves only the spend row.
+		$this->assertSame( 4, $this->ledger->feed_since_revision( '0', 0, 1, 500 )['total'] );
+		$keyset = $this->ledger->feed_since_revision( '4000', $a->id, 1, 500 );
+		$this->assertSame( array( (int) $spend['row']->id ), array_map( 'intval', array_column( $keyset['rows'], 'id' ) ) );
+
+		// Paging + per_page clamp.
+		$page2 = $this->ledger->feed_since_revision( '0', 0, 2, 1 );
+		$this->assertSame( array( $c->id ), array_map( 'intval', array_column( $page2['rows'], 'id' ) ), 'revision order: b(2000), c(3000), a(4000), spend(4000)' );
+		$this->assertCount( 4, $this->ledger->feed_since_revision( '0', 0, 1, 9999 )['rows'] );
+		$this->assertSame( $b->id, (int) $this->ledger->feed_since_revision( '0', 0, 1, 1 )['rows'][0]->id );
+	}
+
+	public function test_ci31_format_row_carries_revision_as_a_string_only_when_known(): void {
+		$row = (object) array(
+			'id'           => '42',
+			'customer_key' => 'a@b.is',
+			'user_id'      => null,
+			'type'         => 'earn',
+			'amount'       => '10.0000',
+			'remaining'    => '10.0000',
+			'currency'     => 'ISK',
+			'order_id'     => null,
+			'refund_id'    => null,
+			'rule_id'      => null,
+			'note'         => null,
+			'expires_at'   => null,
+			'created_at'   => '2026-09-11 16:00:00',
+			'revision'     => '1757606400000000',
+		);
+		$this->assertSame( '1757606400000000', \StoreDash\Credit\Money::format_row( $row, '1043', 0 )['revision'] );
+
+		unset( $row->revision );
+		$this->assertArrayNotHasKey( 'revision', \StoreDash\Credit\Money::format_row( $row, '1043', 0 ), 'pre-column rows: no key, the mirror applies them unguarded' );
 	}
 }

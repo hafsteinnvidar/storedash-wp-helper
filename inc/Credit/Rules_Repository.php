@@ -68,7 +68,9 @@ class Rules_Repository {
 
 		return array(
 			'supabase_id' => $supabase_id,
-			'name'        => isset( $raw['name'] ) ? substr( (string) $raw['name'], 0, 191 ) : '',
+			// Character-based cut: a byte cut can split a multibyte letter and
+			// wpdb then rejects the invalid UTF-8 (audit 2026-11-30 CI-6).
+			'name'        => isset( $raw['name'] ) ? mb_substr( (string) $raw['name'], 0, 191 ) : '',
 			'enabled'     => isset( $raw['enabled'] ) ? ( Settings::to_bool( $raw['enabled'] ) ? 1 : 0 ) : 1,
 			'priority'    => isset( $raw['priority'] ) ? (int) $raw['priority'] : 0,
 			'kind'        => $kind,
@@ -95,10 +97,13 @@ class Rules_Repository {
 	/**
 	 * Replace every rule with the given set (full sync).
 	 *
+	 * All or nothing: if any insert fails the transaction is rolled back, so
+	 * the previous rule set stays in place (audit 2026-11-30 CI-6).
+	 *
 	 * @param array $rules Raw rule payloads.
-	 * @return int Number of rules stored.
+	 * @return int|\WP_Error Number of rules stored, or WP_Error when an insert failed.
 	 */
-	public function replace_all( array $rules ): int {
+	public function replace_all( array $rules ) {
 		global $wpdb;
 		$table = self::table_name();
 		$now   = gmdate( 'Y-m-d H:i:s' );
@@ -133,8 +138,13 @@ class Rules_Repository {
 				array( '%s', '%s', '%d', '%d', '%s', '%f', '%s', null === $rule['expiry_days'] ? null : '%d', '%s', '%s' )
 			);
 			if ( false === $ok ) {
-				\StoreDash_Helpers::log_message( 'Rewards credit rule insert failed: ' . $wpdb->last_error, 'error', array( 'supabase_id' => $rule['supabase_id'] ) );
-				continue;
+				$db_error = $wpdb->last_error;
+				$wpdb->query( 'ROLLBACK' );
+				\StoreDash_Helpers::log_message( 'Rewards credit rule insert failed: ' . $db_error, 'error', array( 'supabase_id' => $rule['supabase_id'] ) );
+				return new \WP_Error(
+					'storedash_credit_rules_failed',
+					sprintf( 'Rewards credit rule %s could not be saved; the previous rules were kept', $rule['supabase_id'] )
+				);
 			}
 			++$count;
 		}
@@ -172,17 +182,5 @@ class Rules_Repository {
 			);
 		}
 		return $out;
-	}
-
-	/**
-	 * Total number of stored rules.
-	 *
-	 * @return int
-	 */
-	public function count(): int {
-		global $wpdb;
-		$table = self::table_name();
-		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- table name is $wpdb->prefix + literal.
-		return (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$table}" );
 	}
 }

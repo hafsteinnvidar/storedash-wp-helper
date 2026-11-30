@@ -131,17 +131,28 @@ class Route_Registry {
 				},
 				'permission_callback' => $manage,
 				'args'                => array(
-					'since'    => array(
+					'since'          => array(
 						'description'       => 'ISO-8601 datetime; only rows created at or after it.',
 						'type'              => 'string',
 						'sanitize_callback' => 'sanitize_text_field',
 					),
-					'page'     => array(
+					'since_revision' => array(
+						'description'       => 'Row revision (UNIX microseconds); rows inserted or changed at or after it, ordered by (revision, id). Takes precedence over since.',
+						'type'              => 'string',
+						'sanitize_callback' => 'sanitize_text_field',
+					),
+					'after_id'       => array(
+						'description'       => 'Keyset tie-break with since_revision: rows AT since_revision only when their id is above this.',
+						'type'              => 'integer',
+						'default'           => 0,
+						'sanitize_callback' => 'absint',
+					),
+					'page'           => array(
 						'type'              => 'integer',
 						'default'           => 1,
 						'sanitize_callback' => 'absint',
 					),
-					'per_page' => array(
+					'per_page'       => array(
 						'type'              => 'integer',
 						'default'           => 200,
 						'sanitize_callback' => 'absint',
