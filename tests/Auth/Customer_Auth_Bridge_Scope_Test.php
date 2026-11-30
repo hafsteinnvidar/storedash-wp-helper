@@ -282,7 +282,7 @@ class Customer_Auth_Bridge_Scope_Test extends TestCase {
 	/**
 	 * Replays WordPress's two determine_current_user passes for
 	 * GET /storedash/v1/credit/me with a junk token AND a valid consumer key
-	 * (what skinroom sends). Pass 1 (WP::init, REST_REQUEST not yet defined
+	 * (what a headless storefront sends). Pass 1 (WP::init, REST_REQUEST not yet defined
 	 * in production) — the bridge fails the token. Pass 2 (WP_REST_Server
 	 * clears user 0 and re-resolves) — the handler accepts the key and the
 	 * bridge passes the key owner through. authenticated_here() is the signal
