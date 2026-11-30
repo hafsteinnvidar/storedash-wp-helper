@@ -118,6 +118,9 @@ class Spend_HandlerTest extends TestCase {
 
 	private function call( $obj, string $method, array $args ) {
 		$m = new ReflectionMethod( $obj, $method );
+		if ( PHP_VERSION_ID < 80100 ) {
+			$m->setAccessible( true );
+		}
 		return $m->invokeArgs( $obj, $args );
 	}
 
