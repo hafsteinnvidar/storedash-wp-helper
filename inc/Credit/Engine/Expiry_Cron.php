@@ -32,6 +32,11 @@ class Expiry_Cron {
 	const HOOK = 'storedash_credit_expire';
 
 	/**
+	 * Most batches (of Ledger::EXPIRE_BATCH rows) one run works through.
+	 */
+	const MAX_BATCHES = 10;
+
+	/**
 	 * Ledger.
 	 *
 	 * @var Ledger
@@ -59,11 +64,19 @@ class Expiry_Cron {
 	}
 
 	/**
-	 * Expire due rows.
+	 * Expire due rows: up to MAX_BATCHES batches, webhooks after each. Stops
+	 * at a short batch (nothing more is due) or a batch with no progress (a
+	 * stuck head of failing rows must not spin) — audit 2026-12-02 CI-9.
 	 */
 	public function run(): void {
-		foreach ( $this->ledger->expire_due() as $result ) {
-			Credit_Webhook::send( 'expired', $result['row'], $result['affected'] );
+		for ( $i = 0; $i < self::MAX_BATCHES; $i++ ) {
+			$batch = $this->ledger->expire_batch();
+			foreach ( $batch['results'] as $result ) {
+				Credit_Webhook::send( 'expired', $result['row'], $result['affected'] );
+			}
+			if ( $batch['selected'] < Ledger::EXPIRE_BATCH || 0 === $batch['progressed'] ) {
+				break;
+			}
 		}
 	}
 }

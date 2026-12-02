@@ -33,7 +33,9 @@ class Earn_Calculator {
 	 * Shipping and fees never earn credit (no basis includes them).
 	 *
 	 * The part of the order paid with rewards credit is subtracted unless
-	 * `earn_on_credit_paid_part` is on.
+	 * `earn_on_credit_paid_part` is on. Credit is a gross (VAT-inclusive)
+	 * amount, so in ex-tax mode it is scaled by basis ÷ gross of the eligible
+	 * lines before it is taken off (audit 2026-12-02 CI-2).
 	 *
 	 * @param array[] $lines          Each: { total: float (ex tax, after discounts), tax: float, excluded: bool, on_sale: bool }.
 	 * @param array   $settings       Normalized settings.
@@ -45,6 +47,7 @@ class Earn_Calculator {
 		$on_sale_ok  = ! empty( $settings['earn_on_sale_items'] );
 		$include_tax = 'subtotal_inc_tax' === $mode;
 		$basis       = 0.0;
+		$gross       = 0.0;
 
 		foreach ( $lines as $line ) {
 			if ( ! empty( $line['excluded'] ) ) {
@@ -54,13 +57,15 @@ class Earn_Calculator {
 				continue;
 			}
 			$basis += (float) ( $line['total'] ?? 0 );
+			$gross += (float) ( $line['total'] ?? 0 ) + (float) ( $line['tax'] ?? 0 );
 			if ( $include_tax ) {
 				$basis += (float) ( $line['tax'] ?? 0 );
 			}
 		}
 
 		if ( empty( $settings['earn_on_credit_paid_part'] ) && $credit_applied > 0 ) {
-			$basis -= $credit_applied;
+			$deduct = ( $include_tax || $gross <= 0 ) ? $credit_applied : $credit_applied * ( $basis / $gross );
+			$basis -= $deduct;
 		}
 
 		return max( 0.0, round( $basis, 4 ) );

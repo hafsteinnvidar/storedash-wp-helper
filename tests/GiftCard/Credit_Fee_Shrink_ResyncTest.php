@@ -70,8 +70,8 @@ class Credit_Fee_Shrink_ResyncTest extends TestCase {
 
 	public function test_credit_fee_shrink_on_recalc_resyncs_the_credit_ledger(): void {
 		$ledger = new Memory_Ledger();
-		$ledger->add_credit( array( 'customer_key' => 'a@b.is', 'amount' => 8000, 'idem_key' => 'earn:1', 'order_id' => 100 ) );
-		$spend = $ledger->consume( 'a@b.is', 8000, array( 'idem_key' => 'spend:501', 'type' => 'spend', 'order_id' => 501 ) );
+		$ledger->add_credit( array( 'customer_key' => 'a@b.is', 'user_id' => 5, 'amount' => 8000, 'idem_key' => 'earn:1', 'order_id' => 100 ) );
+		$spend = $ledger->consume_for_user( 5, 'a@b.is', 8000, array( 'idem_key' => 'spend:501', 'type' => 'spend', 'order_id' => 501 ) );
 
 		$handler           = new Spend_Handler( $ledger, new stdClass() );
 		$pass              = new Credit_Shrink_Test_Pass();

@@ -307,6 +307,9 @@ class StoreDash_API_Customer_Auth {
 		// addresses, phone, items). WooCommerce's own My Account registration
 		// does not link either; past orders become visible only through its
 		// email-verification flow. (Security audit 2026-10-13 #12.)
+		// Rewards credit's "claim past orders" (Credit\Engine\Claim_Service, on
+		// woocommerce_created_customer) links them only after the shopper opens
+		// the emailed claim link, i.e. proves the email.
 
 		$user = get_user_by( 'id', $user_id );
 		if ( ! $user ) {

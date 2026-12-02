@@ -39,7 +39,15 @@ class Refund_Handler_EarnTest extends TestCase {
 			'refund_credit_as_credit' => false,
 		);
 		$GLOBALS['__seo_options'][ Settings::ENABLED_AT_OPTION ] = '2026-10-01 00:00:00';
-		$GLOBALS['sd_test_user_lookup']                          = static function () {
+		// Only accounts earn: the orders belong to user 9 (account email = KEY).
+		$GLOBALS['sd_test_user_lookup']                          = static function ( $field, $value ) {
+			if ( 'id' === $field && 9 === (int) $value ) {
+				return (object) array(
+					'ID'         => 9,
+					'user_email' => self::KEY,
+					'roles'      => array( 'customer' ),
+				);
+			}
 			return false;
 		};
 		$this->ledger  = new Memory_Ledger();
@@ -75,6 +83,7 @@ class Refund_Handler_EarnTest extends TestCase {
 		$order->total         = $total;
 		$order->status        = 'completed';
 		$order->billing_email = self::KEY;
+		$order->customer_id   = 9;
 		$order->lines         = array( new Credit_Test_Line( $total, 0.0, new WC_Product( 7 ) ) );
 		return $order;
 	}
@@ -194,6 +203,33 @@ class Refund_Handler_EarnTest extends TestCase {
 
 		$this->assertEquals( -10.0, (float) $this->ledger->find_by_idem( 'reverse_cancel:603:2' )->amount );
 		$this->assertEquals( 0.0, $this->ledger->balance( self::KEY ) );
+	}
+
+	public function test_ci4_refund_reversal_of_the_first_earn_does_not_count_for_the_re_earn(): void {
+		$order = $this->order( 606, 100.0 );
+		$this->earn( $order );                // E1 = 10.
+		$this->refund( $order, 6061, 50.0 );  // reverse:6061 = -5 from E1.
+		$this->cancel( $order );              // Other 5 → fully → meta cleared.
+
+		$order->status = 'completed';
+		$again         = $this->earn( $order ); // E2 = 5 (50 left unrefunded).
+		$this->assertSame( 'earn:606:2', $again['row']->idem_key );
+		$this->ledger->consume(
+			self::KEY,
+			5.0,
+			array(
+				'idem_key' => 'spend:778',
+				'type'     => Ledger::TYPE_SPEND,
+				'order_id' => 778,
+			)
+		);
+
+		$this->cancel( $order ); // E2 spent: nothing to take back.
+		$this->assertNotSame( '', $order->get_meta( Earn_Handler::META_EARNED ), 'spent re-earn keeps its meta' );
+
+		$order->status = 'completed';
+		$this->assertNull( $this->earn( $order ), 'no third earn' );
+		$this->assertEmpty( $this->rows_by_prefix( 'earn:606:3' ) );
 	}
 
 	public function test_ci32_partly_spent_earn_is_not_earned_again_on_reopen(): void {

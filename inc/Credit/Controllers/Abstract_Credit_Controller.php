@@ -86,18 +86,44 @@ abstract class Abstract_Credit_Controller {
 	 */
 	protected function balance_payload( string $customer_key ): array {
 		$decimals = wc_get_price_decimals();
-		$expiring = $this->ledger->expiring_next( $customer_key );
+		$summary  = $this->ledger->open_summary( $customer_key ); // One read (CI-24).
+		$expiring = $summary['expiring_next'];
 
 		return array(
 			'enabled'       => Settings::is_enabled(),
 			'email'         => $customer_key,
 			'currency'      => get_woocommerce_currency(),
-			'balance'       => Money::to_decimal_string( $this->ledger->balance( $customer_key ), $decimals ),
+			'balance'       => Money::to_decimal_string( $summary['balance'], $decimals ),
 			'expiring_next' => $expiring ? array(
 				'amount' => Money::to_decimal_string( $expiring['amount'], $decimals ),
 				'at'     => Money::to_iso( $expiring['at'] ),
 			) : null,
 			'entries'       => array_map( array( $this, 'format_row' ), $this->ledger->entries( $customer_key, 50 ) ),
+		);
+	}
+
+	/**
+	 * Balance payload for an account (credit/me): its own rows by user id.
+	 *
+	 * @param int    $user_id      WordPress user id.
+	 * @param string $customer_key Account email key (shown as `email`).
+	 * @return array
+	 */
+	protected function balance_payload_for_user( int $user_id, string $customer_key ): array {
+		$decimals = wc_get_price_decimals();
+		$summary  = $this->ledger->open_summary_for_user( $user_id ); // One read (CI-24).
+		$expiring = $summary['expiring_next'];
+
+		return array(
+			'enabled'       => Settings::is_enabled(),
+			'email'         => $customer_key,
+			'currency'      => get_woocommerce_currency(),
+			'balance'       => Money::to_decimal_string( $summary['balance'], $decimals ),
+			'expiring_next' => $expiring ? array(
+				'amount' => Money::to_decimal_string( $expiring['amount'], $decimals ),
+				'at'     => Money::to_iso( $expiring['at'] ),
+			) : null,
+			'entries'       => array_map( array( $this, 'format_row' ), $this->ledger->entries_for_user( $user_id, 50 ) ),
 		);
 	}
 

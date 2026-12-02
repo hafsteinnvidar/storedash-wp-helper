@@ -35,6 +35,12 @@ class Memory_Ledger extends Ledger {
 	public $rollbacks = 0;
 	/** @var string|null Pinned revision clock (UNIX µs); null = real clock. */
 	public $revision_clock = null;
+	/** @var callable|null Called with the row id before a locking read (concurrency seam). */
+	public $before_lock = null;
+	/** @var int Row id whose remaining update throws (failed SQL seam); 0 = none. */
+	public $fail_update_on = 0;
+	/** @var int db_open_rows calls (query-count seam). */
+	public $open_reads = 0;
 
 	public function __construct() {
 		parent::__construct( 'ISK' );
@@ -65,6 +71,9 @@ class Memory_Ledger extends Ledger {
 	}
 
 	protected function db_get( int $id, bool $lock = false ) {
+		if ( $lock && $this->before_lock ) {
+			( $this->before_lock )( $id );
+		}
 		return isset( $this->rows[ $id ] ) ? clone $this->rows[ $id ] : null;
 	}
 
@@ -81,6 +90,9 @@ class Memory_Ledger extends Ledger {
 	}
 
 	protected function db_update_remaining( int $id, float $remaining ): ?string {
+		if ( $id === $this->fail_update_on ) {
+			throw new RuntimeException( 'Deadlock found when trying to get lock' );
+		}
 		$this->rows[ $id ]->remaining = round( $remaining, 4 );
 		return $this->bump_revision( $id );
 	}
@@ -90,17 +102,29 @@ class Memory_Ledger extends Ledger {
 		return $this->bump_revision( $id );
 	}
 
+	protected function db_update_remaining_meta( int $id, float $remaining, array $meta ): ?string {
+		$this->rows[ $id ]->remaining = round( $remaining, 4 );
+		$this->rows[ $id ]->meta      = json_encode( $meta );
+		return $this->bump_revision( $id );
+	}
+
 	private function is_open( $row, string $now ): bool {
 		return null !== $row->remaining && $row->remaining > 0 && ( empty( $row->expires_at ) || $row->expires_at > $now );
 	}
 
 	protected function db_open_rows( string $customer_key, string $now, bool $lock ): array {
+		++$this->open_reads;
 		$out = array();
 		foreach ( $this->rows as $row ) {
 			if ( $row->customer_key === $customer_key && $this->is_open( $row, $now ) ) {
 				$out[] = clone $row;
 			}
 		}
+		return $this->fifo( $out );
+	}
+
+	/** FIFO order: soonest expiry first (NULLS LAST), then oldest. */
+	private function fifo( array $out ): array {
 		usort(
 			$out,
 			static function ( $a, $b ) {
@@ -127,6 +151,49 @@ class Memory_Ledger extends Ledger {
 			$sum += (float) $row->remaining;
 		}
 		return $sum;
+	}
+
+	protected function db_open_rows_for_user( int $user_id, string $now, bool $lock ): array {
+		$out = array();
+		foreach ( $this->rows as $row ) {
+			if ( (int) $row->user_id === $user_id && $this->is_open( $row, $now ) ) {
+				$out[] = clone $row;
+			}
+		}
+		return $this->fifo( $out );
+	}
+
+	protected function db_sum_open_for_user( int $user_id, string $now ): float {
+		$sum = 0.0;
+		foreach ( $this->db_open_rows_for_user( $user_id, $now, false ) as $row ) {
+			$sum += (float) $row->remaining;
+		}
+		return $sum;
+	}
+
+	protected function db_rows_for_user( int $user_id, int $limit ): array {
+		$out = array();
+		foreach ( array_reverse( $this->rows, true ) as $row ) {
+			if ( (int) $row->user_id === $user_id ) {
+				$out[] = clone $row;
+			}
+		}
+		return array_slice( $out, 0, $limit );
+	}
+
+	protected function db_user_rows_not_keyed( int $user_id, string $key, bool $lock ): array {
+		$out = array();
+		foreach ( $this->rows as $row ) {
+			if ( (int) $row->user_id === $user_id && $row->customer_key !== $key ) {
+				$out[] = clone $row;
+			}
+		}
+		return $out;
+	}
+
+	protected function db_update_customer_key( int $id, string $key ): ?string {
+		$this->rows[ $id ]->customer_key = $key;
+		return $this->bump_revision( $id );
 	}
 
 	protected function db_due_rows( string $now ): array {
@@ -526,6 +593,100 @@ class LedgerTest extends TestCase {
 		$this->assertSame( 100.0, $this->ledger->balance( 'a@b.is' ), 'refund 40 + release 40 == applied 80' );
 	}
 
+	// ── CI-6: clawback owed on spent earn credit ───────────────────────
+
+	private function spend_all( int $order_id, float $amount ): void {
+		$this->ledger->consume(
+			'a@b.is',
+			$amount,
+			array(
+				'idem_key' => 'spend:' . $order_id,
+				'order_id' => $order_id,
+			)
+		);
+	}
+
+	public function test_ci6_refund_then_cancel_of_a_spent_earn_keeps_it_on_release_without_double_count(): void {
+		$e = $this->earn( 'earn:a', 1000 );
+		$this->spend_all( 200, 1000 );
+
+		$this->assertNull( $this->ledger->reverse_earn( $e->id, 500, 'reverse:r1' ), 'all spent: nothing taken' );
+		$this->assertNull( $this->ledger->reverse_earn( $e->id, 500, 'reverse:r1' ), 'replay adds nothing' );
+		$this->assertNull( $this->ledger->reverse_earn( $e->id, 1000, 'reverse_cancel:100:1' ) );
+		$this->assertEquals( 1000.0, json_decode( $this->ledger->rows[ $e->id ]->meta, true )['clawback_owed'], 'target capped at the earn, not 500 + 1000' );
+
+		$release = $this->ledger->release_order( 200, 'release:200' );
+
+		$this->assertEquals( 0.0, (float) $release['row']->amount, 'nothing restored' );
+		$this->assertEquals( array( $e->id => 1000 ), json_decode( $release['row']->meta, true )['clawed_on_release'] );
+		$this->assertSame( 0.0, $this->ledger->balance( 'a@b.is' ) );
+		$this->assertEquals( 0.0, json_decode( $this->ledger->rows[ $e->id ]->meta, true )['clawback_owed'] );
+	}
+
+	public function test_ci6_full_refund_before_release_restores_nothing(): void {
+		$e = $this->earn( 'earn:a', 1000 );
+		$this->spend_all( 201, 1000 );
+		$this->ledger->reverse_earn( $e->id, 1000, 'reverse:r1' );
+
+		$release = $this->ledger->release_order( 201, 'release:201' );
+
+		$this->assertTrue( $release['created'] );
+		$this->assertSame( 0.0, $this->ledger->balance( 'a@b.is' ) );
+	}
+
+	public function test_ci6_partly_spent_earn_cancelled_then_spend_released(): void {
+		$e = $this->earn( 'earn:a', 1000 );
+		$this->spend_all( 202, 400 );
+
+		$cancel = $this->ledger->reverse_earn( $e->id, 1000, 'reverse_cancel:100:1' );
+		$this->assertEquals( -600.0, (float) $cancel['row']->amount );
+		$this->assertEquals( 400.0, json_decode( $this->ledger->rows[ $e->id ]->meta, true )['clawback_owed'] );
+
+		$release = $this->ledger->release_order( 202, 'release:202' );
+
+		$this->assertEquals( 0.0, (float) $release['row']->amount );
+		$this->assertSame( 0.0, $this->ledger->balance( 'a@b.is' ), 'the cancelled order earned nothing in the end' );
+	}
+
+	public function test_ci6_half_refund_of_a_partly_spent_earn_restores_the_kept_half(): void {
+		$e = $this->earn( 'earn:a', 1000 );
+		$this->spend_all( 203, 400 );
+
+		$this->ledger->reverse_earn( $e->id, 500, 'reverse:r1' ); // 600 unspent → take 500, owe 0.
+		$this->assertSame( 100.0, $this->ledger->balance( 'a@b.is' ) );
+
+		$release = $this->ledger->release_order( 203, 'release:203' );
+
+		$this->assertEquals( 400.0, (float) $release['row']->amount );
+		$this->assertSame( 500.0, $this->ledger->balance( 'a@b.is' ), 'customer keeps the unrefunded half of the earn' );
+	}
+
+	public function test_ci7_reverse_earn_skips_an_expired_unswept_earn(): void {
+		$e = $this->earn( 'earn:a', 100, '2026-09-01 00:00:00', '2026-01-01 00:00:00' ); // Expired before now (09-11), cron not run.
+		$before = count( $this->ledger->rows );
+
+		$this->assertNull( $this->ledger->reverse_earn( $e->id, 100, 'reverse_cancel:100:1' ) );
+
+		$this->assertCount( $before, $this->ledger->rows, 'no reverse row' );
+		$this->assertSame( 100.0, (float) $this->ledger->rows[ $e->id ]->remaining, 'left for the expiry sweep' );
+	}
+
+	public function test_ci24_open_summary_matches_balance_and_expiring_next_in_one_read(): void {
+		$this->earn( 'earn:a', 30.25, '2026-12-01 00:00:00' );
+		$this->earn( 'earn:b', 50, null );
+		$this->earn( 'earn:old', 99, '2026-09-01 00:00:00' ); // Expired: not counted.
+		$this->ledger->open_reads = 0;
+
+		$summary = $this->ledger->open_summary( 'a@b.is' );
+
+		$this->assertSame( 1, $this->ledger->open_reads );
+		$this->assertSame( $this->ledger->balance( 'a@b.is' ), $summary['balance'] );
+		$this->assertSame( 80.25, $summary['balance'] );
+		$this->assertSame( $this->ledger->expiring_next( 'a@b.is' ), $summary['expiring_next'] );
+		$this->assertSame( array( 'balance' => 0.0, 'expiring_next' => null ), $this->ledger->open_summary( '' ) );
+		$this->assertSame( array( 'balance' => 0.0, 'expiring_next' => null ), $this->ledger->open_summary_for_user( 0 ) );
+	}
+
 	public function test_release_without_spend_returns_null(): void {
 		$this->assertNull( $this->ledger->release_order( 404, 'release:404' ) );
 	}
@@ -569,6 +730,111 @@ class LedgerTest extends TestCase {
 
 		$this->assertSame( array(), $this->ledger->expire_due(), 'second run finds nothing' );
 		$this->assertCount( 3, $this->ledger->rows );
+	}
+
+	public function test_ci25_expiry_uses_the_locked_remaining_not_the_batch_snapshot(): void {
+		$e = $this->earn( 'earn:old', 10, '2026-09-01 00:00:00' );
+		// A claw-back lands between the batch SELECT and the row's update.
+		$this->ledger->before_lock = function ( int $id ) use ( $e ) {
+			if ( $id === (int) $e->id ) {
+				$this->ledger->rows[ $id ]->remaining = 6.0;
+			}
+		};
+
+		$results = $this->ledger->expire_due();
+
+		$this->assertSame( -6.0, (float) $results[0]['row']->amount );
+		$this->assertEquals( array( $e->id => 6.0 ), json_decode( $results[0]['row']->meta, true )['allocated'] );
+	}
+
+	public function test_ci9_expire_batch_reports_selected_and_progressed(): void {
+		$this->earn( 'earn:a', 10, '2026-09-01 00:00:00' );
+		$this->earn( 'earn:b', 10, '2026-09-02 00:00:00' );
+
+		$batch = $this->ledger->expire_batch();
+
+		$this->assertSame( 2, $batch['selected'] );
+		$this->assertSame( 2, $batch['progressed'] );
+		$this->assertCount( 2, $batch['results'] );
+	}
+
+	public function test_ci8_failed_write_inside_a_transaction_returns_wp_error_and_rolls_back(): void {
+		$a = $this->earn( 'earn:a', 30 );
+		$b = $this->earn( 'earn:b', 50 );
+		$this->ledger->fail_update_on = (int) $b->id; // e.g. deadlock victim mid-allocation.
+		$before                       = count( $this->ledger->rows );
+
+		$result = $this->ledger->consume(
+			'a@b.is',
+			60,
+			array(
+				'idem_key' => 'spend:9',
+				'order_id' => 9,
+			)
+		);
+
+		$this->assertInstanceOf( WP_Error::class, $result );
+		$this->assertSame( 'storedash_credit_db', $result->get_error_code() );
+		$this->assertCount( $before, $this->ledger->rows, 'no spend row' );
+		$this->assertSame( 30.0, (float) $this->ledger->rows[ $a->id ]->remaining, 'earlier decrement rolled back' );
+
+		$this->ledger->fail_update_on = 0;
+		$this->ledger->consume( 'a@b.is', 60, array( 'idem_key' => 'spend:10', 'order_id' => 10 ) );
+		$this->ledger->fail_update_on = (int) $b->id;
+		$release                      = $this->ledger->release_order( 10, 'release:10' );
+		$this->assertInstanceOf( WP_Error::class, $release );
+		$this->assertNull( $this->ledger->find_by_idem( 'release:10' ), 'no release row' );
+		$this->assertSame( 20.0, $this->ledger->balance( 'a@b.is' ), 'nothing half-restored' );
+	}
+
+	public function test_ci8_real_primitives_throw_on_failed_sql(): void {
+		$saved           = $GLOBALS['wpdb'] ?? null;
+		$GLOBALS['wpdb'] = new class() {
+			public $prefix     = 'wp_';
+			public $last_error = '';
+			public function prepare( $sql, ...$args ) {
+				return $sql;
+			}
+			public function query( $sql ) {
+				$this->last_error = 'Deadlock found when trying to get lock';
+				return false;
+			}
+			public function get_row( $sql ) {
+				$this->last_error = 'Lock wait timeout exceeded';
+				return null;
+			}
+			public function get_var( $sql ) {
+				return null;
+			}
+		};
+		try {
+			$ledger = new Ledger( 'ISK' );
+			foreach ( array(
+				array( 'db_update_remaining', array( 1, 0.0 ) ),
+				array( 'db_update_meta', array( 1, array() ) ),
+				array( 'db_update_remaining_meta', array( 1, 0.0, array() ) ),
+				array( 'db_update_customer_key', array( 1, 'x@y.is' ) ),
+				array( 'db_get', array( 1, true ) ),
+			) as $call ) {
+				$method = new ReflectionMethod( Ledger::class, $call[0] );
+				if ( PHP_VERSION_ID < 80100 ) {
+					$method->setAccessible( true );
+				}
+				try {
+					$method->invokeArgs( $ledger, $call[1] );
+					$this->fail( $call[0] . ' swallowed the SQL error' );
+				} catch ( RuntimeException $e ) {
+					$this->assertNotSame( '', $e->getMessage() );
+				}
+			}
+			$plain = new ReflectionMethod( Ledger::class, 'db_get' );
+			if ( PHP_VERSION_ID < 80100 ) {
+				$plain->setAccessible( true );
+			}
+			$this->assertNull( $plain->invoke( $ledger, 1, false ), 'unlocked read: not found stays null' );
+		} finally {
+			$GLOBALS['wpdb'] = $saved;
+		}
 	}
 
 	public function test_expire_due_self_heals_when_expire_row_exists_but_remaining_was_not_zeroed(): void {

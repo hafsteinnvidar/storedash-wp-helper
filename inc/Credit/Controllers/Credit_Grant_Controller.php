@@ -25,6 +25,21 @@ use WP_REST_Request;
 class Credit_Grant_Controller extends Abstract_Credit_Controller {
 
 	/**
+	 * The account an email belongs to. Credit belongs to accounts only, so a
+	 * merchant grant / adjust for an email with no account is refused.
+	 *
+	 * @param string $customer_key Customer key.
+	 * @return int|\WP_Error User id, or 400 `storedash_credit_no_account`.
+	 */
+	protected function account_for( string $customer_key ) {
+		$user_id = (int) $this->user_id_for( $customer_key );
+		if ( $user_id <= 0 ) {
+			return $this->error( 'storedash_credit_no_account', 'This customer has no account on the store yet', 400 );
+		}
+		return $user_id;
+	}
+
+	/**
 	 * Grant credit (type=manual, amount > 0).
 	 *
 	 * @param WP_REST_Request $request Request.
@@ -36,6 +51,10 @@ class Credit_Grant_Controller extends Abstract_Credit_Controller {
 		$key = $this->customer_key_from_email( $data['email'] ?? '' );
 		if ( is_wp_error( $key ) ) {
 			return $key;
+		}
+		$user_id = $this->account_for( $key );
+		if ( is_wp_error( $user_id ) ) {
+			return $user_id;
 		}
 
 		// Round to store price decimals like every other credit source, so no
@@ -62,7 +81,7 @@ class Credit_Grant_Controller extends Abstract_Credit_Controller {
 		$result = $this->ledger->add_credit(
 			array(
 				'customer_key' => $key,
-				'user_id'      => $this->user_id_for( $key ),
+				'user_id'      => $user_id,
 				'amount'       => $amount,
 				'expires_at'   => $expires_at,
 				'note'         => isset( $data['note'] ) ? sanitize_text_field( (string) $data['note'] ) : null,
@@ -95,6 +114,10 @@ class Credit_Grant_Controller extends Abstract_Credit_Controller {
 		if ( is_wp_error( $key ) ) {
 			return $key;
 		}
+		$user_id = $this->account_for( $key );
+		if ( is_wp_error( $user_id ) ) {
+			return $user_id;
+		}
 
 		$amount = isset( $data['amount'] ) ? (float) $data['amount'] : 0.0;
 		if ( $amount >= 0 ) {
@@ -124,20 +147,21 @@ class Credit_Grant_Controller extends Abstract_Credit_Controller {
 			return rest_ensure_response( array( 'row' => $this->format_row( $existing ) ) );
 		}
 
-		// Cap at the balance so an adjust can never push a customer negative.
-		$balance = $this->ledger->balance( $key );
+		// Cap at the account's balance (the one the shopper sees and spends) so
+		// an adjust can never push a customer negative.
+		$balance = $this->ledger->balance_for_user( $user_id );
 		$take    = min( $abs_amount, $balance );
 		if ( $take <= 0 ) {
 			return $this->error( 'storedash_credit_insufficient', 'Customer has no rewards credit to adjust', 409 );
 		}
 
-		$result = $this->ledger->consume(
+		$result = $this->ledger->consume_for_user(
+			$user_id,
 			$key,
 			$take,
 			array(
 				'idem_key' => 'adjust:' . $idem,
 				'type'     => Ledger::TYPE_ADJUST,
-				'user_id'  => $this->user_id_for( $key ),
 				'note'     => $note,
 			)
 		);

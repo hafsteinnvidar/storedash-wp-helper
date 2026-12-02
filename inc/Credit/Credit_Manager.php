@@ -20,7 +20,9 @@ use StoreDash\Credit\Blocks\Store_API_Integration;
 use StoreDash\Credit\Checkout\Account_Prompt;
 use StoreDash\Credit\Checkout\Blocks_Checkout_Field;
 use StoreDash\Credit\Checkout\Classic_Checkout;
+use StoreDash\Credit\Engine\Claim_Service;
 use StoreDash\Credit\Engine\Earn_Handler;
+use StoreDash\Credit\Engine\Email_Change_Handler;
 use StoreDash\Credit\Engine\Eligibility;
 use StoreDash\Credit\Engine\Expiry_Cron;
 use StoreDash\Credit\Engine\Refund_Handler;
@@ -55,12 +57,28 @@ class Credit_Manager {
 	protected $spend;
 
 	/**
+	 * Earn handler (shared with the claim service).
+	 *
+	 * @var Earn_Handler
+	 */
+	protected $earn;
+
+	/**
+	 * Claim-past-orders service (hooks + the public claim route).
+	 *
+	 * @var Claim_Service
+	 */
+	protected $claim;
+
+	/**
 	 * Constructor.
 	 */
 	public function __construct() {
-		$this->route_registry = new Route_Registry();
 		$this->ledger         = new Ledger();
 		$this->spend          = new Spend_Handler( $this->ledger, new Eligibility() );
+		$this->earn           = new Earn_Handler( $this->ledger, new Rules_Repository(), new Eligibility() );
+		$this->claim          = new Claim_Service( $this->earn );
+		$this->route_registry = new Route_Registry( $this->claim );
 	}
 
 	/**
@@ -71,9 +89,14 @@ class Credit_Manager {
 
 		// Order lifecycle hooks must run everywhere (admin, REST, cron, frontend):
 		// status changes and refunds come from every surface.
-		( new Earn_Handler( $this->ledger, new Rules_Repository(), new Eligibility() ) )->register_hooks();
-		( new Refund_Handler( $this->ledger ) )->register_hooks();
+		$this->earn->register_hooks();
+		( new Refund_Handler( $this->ledger, $this->spend ) )->register_hooks();
 		( new Expiry_Cron( $this->ledger ) )->register_hooks();
+
+		// Accounts: account email change re-keys the ledger rows; a new account
+		// may claim its past guest orders (setting) once the email is proven.
+		( new Email_Change_Handler( $this->ledger ) )->register_hooks();
+		$this->claim->register_hooks();
 
 		// Cart fee + checkout reservation. Needed on the frontend, WC AJAX and
 		// the Store API (blocks + headless); harmless elsewhere because the fee

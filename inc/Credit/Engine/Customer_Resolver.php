@@ -1,16 +1,14 @@
 <?php
 /**
- * Resolves the ledger customer key for the current shopper / a user / an order.
+ * Resolves the shopper's account and the ledger customer key.
  *
- * The ledger is keyed by lower-cased email so guests can earn (by billing
- * email) and later spend once they register with that address. A logged-in
- * shopper ALWAYS resolves to the account email (wp_users.user_email) — never
- * the billing email typed at checkout or saved in user meta, since both are
- * shopper-editable and would let a logged-in user spend another email's
- * balance. Orders placed by a registered customer resolve through the customer
- * id for the same reason. Headless storefronts are covered because
- * StoreDash_Customer_Auth_Bridge has already set the current user on Store API
- * requests.
+ * Credit belongs to the account (user id): shopper reads and spends go by
+ * current_user_id() / the order's customer id, never by email, so an account
+ * whose (unverified) email matches someone else's guest orders cannot see or
+ * spend anything of theirs. `customer_key` (lower-cased account email) is
+ * still written on every row for the merchant views and the Supabase mirror.
+ * Headless storefronts are covered because StoreDash_Customer_Auth_Bridge has
+ * already set the current user on Store API requests.
  *
  * @package StoreDash\Credit\Engine
  * @since   1.17.0
@@ -32,17 +30,12 @@ use StoreDash\Credit\Ledger;
 class Customer_Resolver {
 
 	/**
-	 * Key for the currently logged-in shopper ('' for guests).
+	 * Account id of the logged-in shopper (0 for guests).
 	 *
-	 * Account email only — the checkout billing field is ignored on purpose.
-	 *
-	 * @return string
+	 * @return int
 	 */
-	public static function current_key(): string {
-		if ( ! is_user_logged_in() ) {
-			return '';
-		}
-		return self::key_for_user( get_current_user_id() );
+	public static function current_user_id(): int {
+		return is_user_logged_in() ? (int) get_current_user_id() : 0;
 	}
 
 	/**

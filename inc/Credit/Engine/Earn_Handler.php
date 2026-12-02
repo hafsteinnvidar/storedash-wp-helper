@@ -10,6 +10,11 @@
  * `earn:{order_id}` idempotency key (`earn:{order_id}:{n}` when re-earning after
  * a cancel reversed the earn), and the enabled-at cut-off for old orders.
  *
+ * Only accounts earn: a guest order (customer id 0) gets an order note and no
+ * credit. A guest order can still earn later through Claim_Service once the
+ * shopper proves the email (that path skips the enabled-at cut-off and uses
+ * the claim window instead).
+ *
  * @package StoreDash\Credit\Engine
  * @since   1.17.0
  */
@@ -49,6 +54,12 @@ class Earn_Handler {
 	 * re-earns with idem `earn:{order_id}:{n+1}`.
 	 */
 	const META_EARN_CANCELS = '_storedash_credit_earn_cancels';
+
+	/**
+	 * Set once the "guest order earns nothing" note was written (the earn
+	 * hooks fire more than once per order).
+	 */
+	const META_GUEST_NOTED = '_storedash_credit_guest_noted';
 
 	/**
 	 * Ledger.
@@ -131,9 +142,13 @@ class Earn_Handler {
 	 *
 	 * @param \WC_Order $order    Order.
 	 * @param array     $settings Normalized settings.
+	 * @param bool      $claim    Called by Claim_Service for a just-linked past
+	 *                            guest order: the enabled-at cut-off does not
+	 *                            apply (the claim window bounds it instead) and
+	 *                            the webhook is `credit.claimed`, not `credit.earned`.
 	 * @return array|null Ledger result or null when nothing was earned.
 	 */
-	public function maybe_earn( \WC_Order $order, array $settings ) {
+	public function maybe_earn( \WC_Order $order, array $settings, bool $claim = false ) {
 		if ( empty( $settings['enabled'] ) ) {
 			return null;
 		}
@@ -144,9 +159,21 @@ class Earn_Handler {
 			return null;
 		}
 
-		$enabled_at = Settings::enabled_at();
-		$created    = $order->get_date_created();
-		if ( '' === $enabled_at || ! $created || $created->getTimestamp() < strtotime( $enabled_at . ' UTC' ) ) {
+		if ( ! $claim ) {
+			$enabled_at = Settings::enabled_at();
+			$created    = $order->get_date_created();
+			if ( '' === $enabled_at || ! $created || $created->getTimestamp() < strtotime( $enabled_at . ' UTC' ) ) {
+				return null;
+			}
+		}
+
+		// Accounts only (audit 2026-12-02 MF-5): credit belongs to a user id.
+		if ( (int) $order->get_customer_id() <= 0 ) {
+			if ( '' === (string) $order->get_meta( self::META_GUEST_NOTED, true ) ) {
+				$order->update_meta_data( self::META_GUEST_NOTED, '1' );
+				$order->add_order_note( __( 'No rewards credit: guest order.', 'storedash' ) );
+				$order->save();
+			}
 			return null;
 		}
 
@@ -155,39 +182,21 @@ class Earn_Handler {
 			return null;
 		}
 
-		$rules = $this->rules->get_enabled();
-		if ( empty( $rules ) ) {
+		$calc = $this->calculate( $order, $settings );
+		if ( null === $calc ) {
 			return null;
 		}
-
-		$context = $this->build_context( $order );
-		$rule    = Rule_Matcher::pick( $rules, $context );
-		if ( ! $rule ) {
-			return null;
-		}
-
-		$decimals = wc_get_price_decimals();
-		$basis    = Earn_Calculator::basis(
-			$context['lines'],
-			$settings,
-			(float) $order->get_meta( Spend_Handler::META_APPLIED, true )
-		);
-		// Refunds made before the earn never earn (later ones are reversed pro-rata).
-		$refunded_before = (float) $order->get_total_refunded();
-		if ( $refunded_before > 0 ) {
-			$basis *= 1 - Refund_Handler::share( $refunded_before, (float) $order->get_total() );
-		}
-		$amount = Earn_Calculator::amount( $rule, $basis, $settings, $decimals );
-		if ( $amount <= 0 ) {
-			return null;
-		}
+		$rule            = $calc['rule'];
+		$amount          = $calc['amount'];
+		$refunded_before = $calc['refunded_before'];
+		$decimals        = wc_get_price_decimals();
 
 		$expires_at = Earn_Calculator::expires_at( $rule, $settings, time() );
 
 		$result = $this->ledger->add_credit(
 			array(
 				'customer_key' => $customer_key,
-				'user_id'      => $order->get_customer_id() ? (int) $order->get_customer_id() : null,
+				'user_id'      => (int) $order->get_customer_id(),
 				'order_id'     => $order->get_id(),
 				'rule_id'      => $rule['supabase_id'],
 				'amount'       => $amount,
@@ -222,10 +231,67 @@ class Earn_Handler {
 		$order->save();
 
 		if ( ! empty( $result['created'] ) ) {
-			Credit_Webhook::send( 'earned', $row );
+			// A claim earns many past orders at once: `credit.claimed` is mirrored
+			// like any ledger row but sends no per-order "you earned" email (the
+			// shopper already got the claim email).
+			$this->send_webhook( $claim ? 'claimed' : 'earned', $row );
 		}
 
 		return $result;
+	}
+
+	/**
+	 * Send the ledger webhook for a new earn row.
+	 *
+	 * @param string $event earned|claimed.
+	 * @param object $row   Ledger row.
+	 */
+	protected function send_webhook( string $event, $row ): void {
+		Credit_Webhook::send( $event, $row );
+	}
+
+	/**
+	 * What an order would earn right now: matching rule + amount. No writes.
+	 *
+	 * Shared by maybe_earn() and the claim estimate. Ignores the customer
+	 * (guest or account) and the enabled-at cut-off; callers gate those.
+	 *
+	 * @param \WC_Order $order    Order.
+	 * @param array     $settings Normalized settings.
+	 * @return array|null { rule: array, amount: float, refunded_before: float } or null when nothing.
+	 */
+	public function calculate( \WC_Order $order, array $settings ) {
+		$rules = $this->rules->get_enabled();
+		if ( empty( $rules ) ) {
+			return null;
+		}
+
+		$context = $this->build_context( $order );
+		$rule    = Rule_Matcher::pick( $rules, $context );
+		if ( ! $rule ) {
+			return null;
+		}
+
+		$basis = Earn_Calculator::basis(
+			$context['lines'],
+			$settings,
+			(float) $order->get_meta( Spend_Handler::META_APPLIED, true )
+		);
+		// Refunds made before the earn never earn (later ones are reversed pro-rata).
+		$refunded_before = (float) $order->get_total_refunded();
+		if ( $refunded_before > 0 ) {
+			$basis *= 1 - Refund_Handler::share( $refunded_before, (float) $order->get_total() );
+		}
+		$amount = Earn_Calculator::amount( $rule, $basis, $settings, wc_get_price_decimals() );
+		if ( $amount <= 0 ) {
+			return null;
+		}
+
+		return array(
+			'rule'            => $rule,
+			'amount'          => $amount,
+			'refunded_before' => $refunded_before,
+		);
 	}
 
 	/**

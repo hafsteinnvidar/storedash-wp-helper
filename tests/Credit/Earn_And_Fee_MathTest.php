@@ -74,9 +74,19 @@ class Earn_And_Fee_MathTest extends TestCase {
 
 	public function test_credit_paid_part_is_subtracted_unless_allowed(): void {
 		$lines = $this->lines();
-		$this->assertSame( 700.0, Earn_Calculator::basis( $lines, $this->settings(), 300.0 ) );
+		// Credit is gross: 300 incl. 24% VAT = 241.9355 ex tax (CI-2).
+		$this->assertSame( 758.0645, Earn_Calculator::basis( $lines, $this->settings(), 300.0 ) );
+		$this->assertSame( 940.0, Earn_Calculator::basis( $lines, $this->settings( array( 'earn_basis' => 'subtotal_inc_tax' ) ), 300.0 ), 'inc-tax: gross on both sides' );
 		$this->assertSame( 1000.0, Earn_Calculator::basis( $lines, $this->settings( array( 'earn_on_credit_paid_part' => true ) ), 300.0 ) );
 		$this->assertSame( 0.0, Earn_Calculator::basis( $lines, $this->settings(), 5000.0 ), 'never negative' );
+	}
+
+	public function test_ci2_half_credit_paid_order_earns_on_the_cash_half_ex_tax(): void {
+		// 10,000 ex tax (12,400 gross), 6,200 paid with credit → 5,000 cash ex tax.
+		$lines = array( array( 'total' => 10000, 'tax' => 2400, 'excluded' => false, 'on_sale' => false ) );
+		$basis = Earn_Calculator::basis( $lines, $this->settings(), 6200.0 );
+		$this->assertSame( 5000.0, $basis );
+		$this->assertSame( 250.0, Earn_Calculator::amount( array( 'kind' => 'percent', 'value' => 5 ), $basis, $this->settings(), 0 ) );
 	}
 
 	public function test_amount_percent_fixed_and_rounding(): void {

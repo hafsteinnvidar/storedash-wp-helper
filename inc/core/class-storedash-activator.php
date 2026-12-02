@@ -422,8 +422,10 @@ class StoreDash_Activator {
 	/**
 	 * Create the rewards credit tables.
 	 *
-	 * Ledger rows are append-only money movements keyed by lower-cased billing
-	 * email; `idem_key` is UNIQUE so every write is idempotent. Rules are a
+	 * Ledger rows are append-only money movements owned by `user_id` (shopper
+	 * reads and spends go by user id; credit db 1.2.0 adds idx_user_id) and
+	 * labelled with the lower-cased account email in `customer_key` for the
+	 * merchant views; `idem_key` is UNIQUE so every write is idempotent. Rules are a
 	 * full-replace mirror of the Storedash rules keyed by `supabase_id`.
 	 */
 	private static function create_credit_tables(): void {
@@ -454,6 +456,7 @@ class StoreDash_Activator {
             PRIMARY KEY  (id),
             UNIQUE KEY idx_idem_key (idem_key),
             KEY idx_customer_key (customer_key),
+            KEY idx_user_id (user_id),
             KEY idx_order_id (order_id),
             KEY idx_refund_id (refund_id),
             KEY idx_expires_at (expires_at),
@@ -498,6 +501,14 @@ class StoreDash_Activator {
 			} else {
 				self::log( 'Database error during credit ledger revision backfill: ' . $wpdb->last_error, 'error' );
 			}
+		}
+
+		// Credit db 1.2.0: idx_user_id (shopper balance / spend / re-key select
+		// by user_id). dbDelta above adds the index on existing tables; the
+		// version only records that it ran.
+		if ( version_compare( get_option( 'storedash_credit_db_version', '1.0.0' ), '1.1.0', '>=' )
+			&& version_compare( get_option( 'storedash_credit_db_version', '1.0.0' ), '1.2.0', '<' ) ) {
+			update_option( 'storedash_credit_db_version', '1.2.0', false );
 		}
 
 		dbDelta( $sql_rules );

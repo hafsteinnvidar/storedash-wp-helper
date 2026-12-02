@@ -2,10 +2,12 @@
 /**
  * Rewards credit REST routes (contract B).
  *
- * Every route except `/credit/me` requires `manage_woocommerce` (consumer-key
- * auth via StoreDash_Auth_Handler). `/credit/me` is authenticated by the
- * X-StoreDash-Customer token through StoreDash_Customer_Auth_Bridge and only
- * requires a logged-in user.
+ * Every route except `/credit/me` and `/credit/claim` requires
+ * `manage_woocommerce` (consumer-key auth via StoreDash_Auth_Handler).
+ * `/credit/me` is authenticated by the X-StoreDash-Customer token through
+ * StoreDash_Customer_Auth_Bridge and only requires a logged-in user.
+ * `/credit/claim` is public: the emailed one-time token is the credential
+ * (rate limited per IP).
  *
  * @package StoreDash\Credit
  * @since   1.17.0
@@ -19,9 +21,11 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 use StoreDash\Core\Base_Permissions;
 use StoreDash\Credit\Controllers\Credit_Balance_Controller;
+use StoreDash\Credit\Controllers\Credit_Claim_Controller;
 use StoreDash\Credit\Controllers\Credit_Grant_Controller;
 use StoreDash\Credit\Controllers\Credit_Ledger_Controller;
 use StoreDash\Credit\Controllers\Credit_Sync_Controller;
+use StoreDash\Credit\Engine\Claim_Service;
 use WP_REST_Server;
 
 /**
@@ -46,16 +50,26 @@ class Route_Registry {
 	protected $permissions;
 
 	/**
-	 * Constructor.
+	 * Claim service (shared with Credit_Manager's hooks).
+	 *
+	 * @var Claim_Service|null
 	 */
-	public function __construct() {
-		$this->permissions = new Base_Permissions();
+	protected $claim_service;
+
+	/**
+	 * Constructor.
+	 *
+	 * @param Claim_Service|null $claim_service Claim service.
+	 */
+	public function __construct( $claim_service = null ) {
+		$this->permissions   = new Base_Permissions();
+		$this->claim_service = $claim_service;
 	}
 
 	/**
 	 * Controller factory.
 	 *
-	 * @param string $name sync|balance|ledger|grant.
+	 * @param string $name sync|balance|ledger|grant|claim.
 	 * @return object|null
 	 */
 	protected function get_controller( string $name ) {
@@ -74,6 +88,9 @@ class Route_Registry {
 				break;
 			case 'grant':
 				$this->controllers[ $name ] = new Credit_Grant_Controller();
+				break;
+			case 'claim':
+				$this->controllers[ $name ] = new Credit_Claim_Controller( $this->claim_service );
 				break;
 			default:
 				return null;
@@ -198,6 +215,31 @@ class Route_Registry {
 				'permission_callback' => function () {
 					return is_user_logged_in();
 				},
+			)
+		);
+
+		// Public claim link (emailed by Storedash). The token is the credential.
+		register_rest_route(
+			$namespace,
+			'/credit/claim',
+			array(
+				'methods'             => WP_REST_Server::READABLE,
+				'callback'            => function ( $request ) {
+					return $this->get_controller( 'claim' )->claim( $request );
+				},
+				'permission_callback' => '__return_true',
+				'args'                => array(
+					'uid'   => array(
+						'type'              => 'integer',
+						'default'           => 0,
+						'sanitize_callback' => 'absint',
+					),
+					'token' => array(
+						'type'              => 'string',
+						'default'           => '',
+						'sanitize_callback' => 'sanitize_text_field',
+					),
+				),
 			)
 		);
 	}

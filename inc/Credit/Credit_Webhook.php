@@ -48,7 +48,12 @@ class Credit_Webhook {
 	/**
 	 * Send a ledger event.
 	 *
-	 * @param string $event    Logical event (earned|spent|reversed|expired|granted|adjusted|released).
+	 * `rekeyed` = the row moved to the account's new email (customer_key changed,
+	 * revision bumped, nothing else). It never means new credit.
+	 * `claimed` = an earn row written by a past-orders claim: mirrored like
+	 * `earned`, but no per-order "you earned" email.
+	 *
+	 * @param string $event    Logical event (earned|claimed|spent|reversed|expired|granted|adjusted|released|rekeyed).
 	 * @param object $row      Ledger row (DB object).
 	 * @param array  $affected Earn rows whose `remaining` changed: [{id, remaining, revision}].
 	 * @return bool Whether a request was dispatched.
@@ -90,6 +95,69 @@ class Credit_Webhook {
 			'affected'  => $affected_out,
 		);
 
+		return self::post( $url, $payload );
+	}
+
+	/**
+	 * Body of the `credit.claim_requested` event (non-ledger: no `row`).
+	 *
+	 * Pure — unit tested; the shape is the cross-repo contract (plan
+	 * rewards-credit-accounts-only-claim-2026-12-02).
+	 *
+	 * @param array  $claim     { user_id, email, first_name, claim_url, expires_at, order_count, estimated_amount, currency, token_id }.
+	 * @param string $store_id  Store id.
+	 * @param string $store_url Store URL.
+	 * @param string $timestamp UTC "Y-m-d H:i:s".
+	 * @return array
+	 */
+	public static function claim_payload( array $claim, string $store_id, string $store_url, string $timestamp ): array {
+		return array(
+			'action'    => self::action_name( 'claim_requested' ),
+			'store_id'  => $store_id,
+			'store_url' => $store_url,
+			'timestamp' => $timestamp,
+			'claim'     => array(
+				'user_id'          => (int) $claim['user_id'],
+				'email'            => (string) $claim['email'],
+				'first_name'       => (string) $claim['first_name'],
+				'claim_url'        => (string) $claim['claim_url'],
+				'expires_at'       => (string) $claim['expires_at'],
+				'order_count'      => (int) $claim['order_count'],
+				'estimated_amount' => (string) $claim['estimated_amount'],
+				'currency'         => (string) $claim['currency'],
+				'token_id'         => (string) $claim['token_id'],
+			),
+		);
+	}
+
+	/**
+	 * Send `credit.claim_requested` (Storedash emails the claim link).
+	 *
+	 * @param array $claim See claim_payload().
+	 * @return bool Whether a request was dispatched.
+	 */
+	public static function send_claim_requested( array $claim ): bool {
+		if ( ! \StoreDash_Helpers::is_store_connected() ) {
+			return false;
+		}
+		$url = \StoreDash_Helpers::resolve_webhook_url( self::URL_OPTION, self::DEFAULT_URL );
+		if ( '' === $url ) {
+			return false;
+		}
+		return self::post(
+			$url,
+			self::claim_payload( $claim, (string) get_option( 'woodash_store_id', '' ), get_site_url(), current_time( 'mysql', true ) )
+		);
+	}
+
+	/**
+	 * Sign and post a payload (fire-and-forget).
+	 *
+	 * @param string $url     Endpoint.
+	 * @param array  $payload Body.
+	 * @return bool Whether a request was dispatched.
+	 */
+	protected static function post( string $url, array $payload ): bool {
 		// Sign the EXACT bytes that are sent so the Go receiver's HMAC matches.
 		$body    = wp_json_encode( $payload );
 		$headers = array( 'Content-Type' => 'application/json' );

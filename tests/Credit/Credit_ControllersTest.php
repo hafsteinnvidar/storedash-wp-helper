@@ -22,6 +22,7 @@ use StoreDash\Credit\Engine\Credit_Request;
 use StoreDash\Credit\Engine\Fee_Calculator;
 use StoreDash\Credit\Ledger;
 use StoreDash\Credit\Rules_Repository;
+use StoreDash\Credit\Settings;
 
 require_once __DIR__ . '/LedgerTest.php'; // Memory_Ledger.
 
@@ -141,12 +142,19 @@ class Credit_ControllersTest extends TestCase {
 		$this->saved_wpdb     = $GLOBALS['wpdb'] ?? null;
 		$this->saved_decimals = $GLOBALS['__test_price_decimals'];
 		$GLOBALS['__seo_options'] = array();
+		// Accounts: 7 = shopper@example.com, 8 = a@example.com. Any other email has none.
 		$GLOBALS['sd_test_user_lookup'] = static function ( $field, $value ) {
-			if ( 'id' === $field && 7 === (int) $value ) {
-				$user             = new stdClass();
-				$user->ID         = 7;
-				$user->user_email = 'shopper@example.com';
-				return $user;
+			$accounts = array(
+				7 => 'shopper@example.com',
+				8 => 'a@example.com',
+			);
+			foreach ( $accounts as $id => $email ) {
+				if ( ( 'id' === $field && $id === (int) $value ) || ( 'email' === $field && strtolower( (string) $value ) === $email ) ) {
+					$user             = new stdClass();
+					$user->ID         = $id;
+					$user->user_email = $email;
+					return $user;
+				}
 			}
 			return false;
 		};
@@ -189,10 +197,12 @@ class Credit_ControllersTest extends TestCase {
 		}
 	}
 
-	private function seed_credit( string $email, float $amount ): void {
+	private function seed_credit( string $email, float $amount, $user_id = 'auto' ): void {
+		$user = 'auto' === $user_id ? get_user_by( 'email', $email ) : null;
 		$this->ledger->add_credit(
 			array(
 				'customer_key' => Ledger::customer_key( $email ),
+				'user_id'      => 'auto' === $user_id ? ( $user ? (int) $user->ID : null ) : $user_id,
 				'idem_key'     => 'seed:' . uniqid( '', true ),
 				'amount'       => $amount,
 				'type'         => Ledger::TYPE_MANUAL,
@@ -305,11 +315,12 @@ class Credit_ControllersTest extends TestCase {
 			return 'bad' !== $data['supabase_id'];
 		};
 		$GLOBALS['wpdb'] = $wpdb;
+		$before          = get_option( Settings::OPTION, null );
 
 		$result = ( new Credit_Sync_Controller( null, $this->ledger ) )->sync(
 			new WP_REST_Request(
 				array(
-					'settings' => array( 'enabled' => true ),
+					'settings' => array( 'enabled' => true, 'max_spend_pct' => 12 ),
 					'rules'    => array( self::rule( 'ok-1' ), self::rule( 'bad' ), self::rule( 'ok-2' ) ),
 				)
 			)
@@ -320,6 +331,7 @@ class Credit_ControllersTest extends TestCase {
 		$this->assertSame( 500, $result->data['status'] );
 		$this->assertSame( 'ROLLBACK', end( $wpdb->queries ) );
 		$this->assertNotContains( 'COMMIT', $wpdb->queries );
+		$this->assertSame( $before, get_option( Settings::OPTION, null ), 'CI-3: settings untouched when the rules roll back' );
 	}
 
 	public function test_ci6_clean_sync_commits_and_reports_every_rule(): void {

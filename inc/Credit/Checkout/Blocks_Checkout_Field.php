@@ -88,8 +88,7 @@ class Blocks_Checkout_Field {
 
 		// woocommerce_init runs before the cart is loaded from the session, so
 		// read the balance straight from the ledger rather than via cart_state().
-		$customer_key = Customer_Resolver::current_key();
-		$balance      = '' === $customer_key ? 0.0 : $this->ledger->balance( $customer_key );
+		$balance = $this->ledger->balance_for_user( Customer_Resolver::current_user_id() );
 		if ( $balance <= 0 ) {
 			return;
 		}

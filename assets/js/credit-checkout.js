@@ -66,7 +66,14 @@
     $('#storedash_credit_amount').prop('disabled', true)
     return true
   })
+  // A failed submit (e.g. declined card) comes back with refresh=false, so
+  // WooCommerce does not re-render the review table. Re-render it and the
+  // credit box from the session so the page never shows a credit the next
+  // attempt would not apply, and forget the last posted choice so the shopper
+  // can re-send it (audit 2026-12-02 MF-1).
   $(document.body).on('checkout_error', function () {
     $('#storedash_credit_amount').prop('disabled', false)
+    lastPayload = ''
+    $(document.body).trigger('update_checkout')
   })
 })(jQuery)

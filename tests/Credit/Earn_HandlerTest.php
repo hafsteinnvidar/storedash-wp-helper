@@ -232,6 +232,7 @@ class Earn_HandlerTest extends TestCase {
 		// Two lines of 50 (total 100). Line B refunded (50) while processing, then completed.
 		$order           = self::order( 901, 100.0, array( 50, 50 ) );
 		$order->status   = 'completed';
+		$order->customer_id = 42;
 		$order->refunded = 50.0;
 
 		$result = $this->handler()->maybe_earn( $order, Settings::get() );
@@ -244,6 +245,7 @@ class Earn_HandlerTest extends TestCase {
 	public function test_mf7_no_refund_earns_full_basis_and_records_zero_base(): void {
 		$order         = self::order( 902, 100.0, array( 50, 50 ) );
 		$order->status = 'completed';
+		$order->customer_id = 42;
 
 		$result = $this->handler()->maybe_earn( $order, Settings::get() );
 
@@ -260,6 +262,7 @@ class Earn_HandlerTest extends TestCase {
 		$GLOBALS['__credit_test_tz_offset']                          = 12 * 3600;
 		$order         = self::order( 903, 100.0, array( 100 ) );
 		$order->status = 'completed';
+		$order->customer_id = 42;
 
 		$result = $this->handler()->maybe_earn( $order, Settings::get() );
 

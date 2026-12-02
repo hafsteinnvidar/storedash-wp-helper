@@ -1,0 +1,666 @@
+<?php
+/**
+ * "Claim past orders": rewards credit for a new account's earlier guest orders,
+ * once the shopper has proven they own the email.
+ *
+ * Guest orders never earn (Earn_Handler). When a store turns on
+ * `claim_past_orders`, a new customer account (`woocommerce_created_customer`:
+ * checkout signup, My Account signup, headless customer-auth/register) whose
+ * email matches recent eligible guest orders gets a one-time claim link,
+ * emailed by Storedash (`credit.claim_requested` webhook). Opening the link
+ * (`GET storedash/v1/credit/claim?uid=&token=`) links those orders to the
+ * account and earns each one (`earn:{order_id}`; expiry counts from the claim).
+ * On WooCommerce 11+ a verified email (`woocommerce_customer_email_verified`,
+ * incl. via password reset) runs the same claim without a link.
+ *
+ * Nothing links guest orders before the email is proven: customer-auth/register
+ * deliberately does not (security audit 2026-10-13 #12), and an unverified
+ * account email must never reach guest credit (audit 2026-12-02 MF-5).
+ *
+ * Token: 32 random bytes (hex) in the link; the account stores only its sha256,
+ * the email it was issued for and the expiry (user meta `_storedash_credit_claim`).
+ * Single use; a newer account creation replaces it; an account email change
+ * voids it.
+ *
+ * WordPress / WooCommerce access goes through protected seams so the logic is
+ * unit tested against a double.
+ *
+ * @package StoreDash\Credit\Engine
+ * @since   1.37.0
+ */
+
+namespace StoreDash\Credit\Engine;
+
+if ( ! defined( 'ABSPATH' ) ) {
+	exit;
+}
+
+use StoreDash\Credit\Credit_Webhook;
+use StoreDash\Credit\Ledger;
+use StoreDash\Credit\Money;
+use StoreDash\Credit\Settings;
+
+/**
+ * Claim flow.
+ *
+ * @since 1.37.0
+ */
+class Claim_Service {
+
+	/**
+	 * User meta holding the pending claim token.
+	 */
+	const META_TOKEN = '_storedash_credit_claim';
+
+	/**
+	 * Token lifetime (seconds): 7 days.
+	 */
+	const TOKEN_TTL = 604800;
+
+	/**
+	 * Seconds per day (the claim window is in days).
+	 */
+	const DAY = 86400;
+
+	/**
+	 * Most past orders one claim looks at.
+	 */
+	const MAX_ORDERS = 100;
+
+	/**
+	 * Claim requests allowed per IP per window.
+	 */
+	const RATE_MAX    = 20;
+	const RATE_WINDOW = 600;
+
+	/**
+	 * Storefront account page for rewards credit (relative to the storefront URL).
+	 */
+	const STOREFRONT_CREDIT_PATH = '/minar-sidur/inneign';
+
+	/**
+	 * Redirect results (`?credit_claim=`).
+	 */
+	const RESULT_OK      = 'ok';
+	const RESULT_INVALID = 'invalid';
+	const RESULT_EXPIRED = 'expired';
+	const RESULT_USED    = 'used';
+
+	/**
+	 * Earn handler (does the actual earning).
+	 *
+	 * @var Earn_Handler
+	 */
+	protected $earn;
+
+	/**
+	 * Constructor.
+	 *
+	 * @param Earn_Handler|null $earn Earn handler.
+	 */
+	public function __construct( $earn = null ) {
+		$this->earn = $earn ? $earn : new Earn_Handler();
+	}
+
+	/**
+	 * Hooks: [ hook, method, priority, accepted args ].
+	 *
+	 * The verified hook runs before WooCommerce's own
+	 * `wc_update_new_customer_past_orders` (priority 10), which links EVERY guest
+	 * order and would leave none with customer id 0 to claim. On WooCommerce
+	 * before 11 the hook never fires, so adding it is harmless there.
+	 *
+	 * @return array[]
+	 */
+	public function hooks(): array {
+		return array(
+			array( 'woocommerce_created_customer', 'on_created_customer', 20, 1 ),
+			array( 'woocommerce_customer_email_verified', 'on_email_verified', 5, 1 ),
+		);
+	}
+
+	/**
+	 * Register hooks.
+	 */
+	public function register_hooks(): void {
+		foreach ( $this->hooks() as $hook ) {
+			add_action( $hook[0], array( $this, $hook[1] ), $hook[2], $hook[3] );
+		}
+	}
+
+	// ── Triggers ──────────────────────────────────────────────────────────
+
+	/**
+	 * New customer account: send a claim link when past guest orders would earn.
+	 *
+	 * Never throws — account creation must not fail because of this.
+	 *
+	 * @param int $user_id New user id.
+	 * @return array|null The `claim` object sent, or null when nothing was sent.
+	 */
+	public function on_created_customer( $user_id ) {
+		try {
+			return $this->request_claim( (int) $user_id );
+		} catch ( \Throwable $e ) {
+			\StoreDash_Helpers::log_message( 'Rewards credit claim request failed: ' . $e->getMessage(), 'error', array( 'user_id' => (int) $user_id ) );
+			return null;
+		}
+	}
+
+	/**
+	 * WooCommerce 11+ verified the account email: claim without a link.
+	 *
+	 * @param int $user_id User id.
+	 * @return array|null { orders, amount } or null when off / nothing claimed.
+	 */
+	public function on_email_verified( $user_id ) {
+		$user_id = (int) $user_id;
+		if ( ! $this->claim_enabled() || $user_id <= 0 ) {
+			return null;
+		}
+		try {
+			$result = $this->claim( $user_id );
+			// A pending link has nothing left to do.
+			$token = $this->read_token( $user_id );
+			if ( $token && empty( $token['used'] ) ) {
+				$token['used'] = $this->now();
+				$this->write_token( $user_id, $token );
+			}
+			return $result;
+		} catch ( \Throwable $e ) {
+			\StoreDash_Helpers::log_message( 'Rewards credit verified-email claim failed: ' . $e->getMessage(), 'error', array( 'user_id' => $user_id ) );
+			return null;
+		}
+	}
+
+	/**
+	 * Build + send the claim request for an account.
+	 *
+	 * @param int $user_id User id.
+	 * @return array|null The `claim` object sent, or null.
+	 */
+	public function request_claim( int $user_id ) {
+		if ( ! $this->claim_enabled() || $user_id <= 0 ) {
+			return null;
+		}
+		$user = $this->get_user( $user_id );
+		if ( ! $user ) {
+			return null;
+		}
+		$email = Ledger::customer_key( (string) $user->user_email );
+		if ( '' === $email ) {
+			return null;
+		}
+
+		$estimate = $this->estimate( $email );
+		if ( $estimate['order_count'] <= 0 ) {
+			return null;
+		}
+
+		$token = $this->issue_token( $user_id, $email );
+		$claim = array(
+			'user_id'          => $user_id,
+			'email'            => $email,
+			'first_name'       => $this->first_name( $user, $estimate['orders'] ),
+			'claim_url'        => $this->claim_url( $user_id, $token['raw'] ),
+			'expires_at'       => gmdate( 'Y-m-d\TH:i:s\Z', $token['expires'] ),
+			'order_count'      => $estimate['order_count'],
+			'estimated_amount' => Money::to_decimal_string( $estimate['amount'], wc_get_price_decimals() ),
+			'currency'         => $this->currency(),
+			'token_id'         => substr( $token['hash'], 0, 12 ),
+		);
+
+		$this->send_webhook( $claim );
+		return $claim;
+	}
+
+	// ── Eligibility + estimate ────────────────────────────────────────────
+
+	/**
+	 * Order statuses that count as earned for the store's earn setting.
+	 *
+	 * @param array $settings Normalized settings.
+	 * @return string[]
+	 */
+	public static function earn_statuses( array $settings ): array {
+		return 'processing' === ( $settings['earn_on_status'] ?? 'completed' )
+			? array( 'processing', 'completed' )
+			: array( 'completed' );
+	}
+
+	/**
+	 * Past guest orders this email could claim: customer id 0, billing email =
+	 * the email, created inside the claim window, at the earn status (or a
+	 * later paid one), not earned yet, not fully refunded. Oldest first.
+	 *
+	 * @param string $email Customer key (lower-cased email).
+	 * @return \WC_Order[]
+	 */
+	public function eligible_orders( string $email ): array {
+		$settings = Settings::get();
+		$email    = Ledger::customer_key( $email );
+		if ( '' === $email ) {
+			return array();
+		}
+		$statuses = self::earn_statuses( $settings );
+		$since    = $this->now() - (int) $settings['claim_past_orders_days'] * self::DAY;
+
+		$out = array();
+		foreach ( $this->find_candidate_orders( $email, $since, $statuses ) as $order ) {
+			if ( ! $order instanceof \WC_Order || $order instanceof \WC_Order_Refund ) {
+				continue;
+			}
+			if ( (int) $order->get_customer_id() !== 0 ) {
+				continue;
+			}
+			if ( Ledger::customer_key( (string) $order->get_billing_email() ) !== $email ) {
+				continue;
+			}
+			if ( ! in_array( $order->get_status(), $statuses, true ) ) {
+				continue;
+			}
+			$created = $order->get_date_created();
+			if ( ! $created || $created->getTimestamp() < $since ) {
+				continue;
+			}
+			if ( '' !== (string) $order->get_meta( Earn_Handler::META_EARNED, true ) ) {
+				continue;
+			}
+			$total = (float) $order->get_total();
+			if ( $total > 0 && (float) $order->get_total_refunded() >= $total - Money::EPSILON ) {
+				continue;
+			}
+			$out[] = $order;
+			if ( count( $out ) >= self::MAX_ORDERS ) {
+				break;
+			}
+		}
+		return $out;
+	}
+
+	/**
+	 * What claiming would give this email (no writes). Orders that would earn
+	 * nothing (no rule matches, excluded products) are left out of the count.
+	 *
+	 * @param string $email Customer key.
+	 * @return array { order_count: int, amount: float, orders: \WC_Order[] }
+	 */
+	public function estimate( string $email ): array {
+		$settings = Settings::get();
+		$orders   = array();
+		$amount   = 0.0;
+		foreach ( $this->eligible_orders( $email ) as $order ) {
+			$calc = $this->earn->calculate( $order, $settings );
+			if ( null === $calc ) {
+				continue;
+			}
+			$orders[] = $order;
+			$amount  += (float) $calc['amount'];
+		}
+		return array(
+			'order_count' => count( $orders ),
+			'amount'      => round( $amount, 4 ),
+			'orders'      => $orders,
+		);
+	}
+
+	// ── Claim ─────────────────────────────────────────────────────────────
+
+	/**
+	 * Link the account's eligible past guest orders to it and earn each one.
+	 *
+	 * Safe to repeat: linked orders are no longer guest orders, and the earn is
+	 * idempotent (`_storedash_credit_earned` + `earn:{order_id}`).
+	 *
+	 * @param int $user_id User id.
+	 * @return array { orders: int (linked), earned: int, amount: float }
+	 */
+	public function claim( int $user_id ): array {
+		$out  = array(
+			'orders' => 0,
+			'earned' => 0,
+			'amount' => 0.0,
+		);
+		$user = $this->get_user( $user_id );
+		if ( ! $user ) {
+			return $out;
+		}
+		$settings = Settings::get();
+		foreach ( $this->eligible_orders( Ledger::customer_key( (string) $user->user_email ) ) as $order ) {
+			$this->link_order( $order, $user );
+			++$out['orders'];
+			$result = $this->earn->maybe_earn( $order, $settings, true );
+			if ( is_array( $result ) && ! empty( $result['row'] ) ) {
+				++$out['earned'];
+				$out['amount'] += (float) $result['row']->amount;
+			}
+		}
+		$out['amount'] = round( $out['amount'], 4 );
+		return $out;
+	}
+
+	/**
+	 * Handle a claim link: verify, mark used, claim. Returns where to send the
+	 * shopper, or null when the IP is over the rate limit.
+	 *
+	 * @param int    $user_id User id from the link.
+	 * @param string $raw     Raw token from the link.
+	 * @param string $ip      Client IP ('' = unknown, not limited).
+	 * @return string|null Redirect URL.
+	 */
+	public function handle_link( int $user_id, string $raw, string $ip ) {
+		if ( '' !== $ip && ! $this->rate_limit_ok( $ip ) ) {
+			return null;
+		}
+
+		$status = $this->claim_enabled() ? $this->verify( $user_id, $raw ) : self::RESULT_INVALID;
+		if ( self::RESULT_OK !== $status ) {
+			return $this->account_url( $status );
+		}
+
+		// Mark used before the work, so a second click (or a mail scanner racing
+		// the shopper) cannot run it twice; the claim itself is idempotent anyway.
+		$token         = $this->read_token( $user_id );
+		$token['used'] = $this->now();
+		$this->write_token( $user_id, $token );
+
+		try {
+			$this->claim( $user_id );
+		} catch ( \Throwable $e ) {
+			\StoreDash_Helpers::log_message( 'Rewards credit claim failed: ' . $e->getMessage(), 'error', array( 'user_id' => $user_id ) );
+		}
+		return $this->account_url( null );
+	}
+
+	// ── Token ─────────────────────────────────────────────────────────────
+
+	/**
+	 * Issue (and store) a fresh token for an account, replacing any older one.
+	 *
+	 * @param int    $user_id User id.
+	 * @param string $email   Customer key the token is bound to.
+	 * @return array { raw, hash, expires }
+	 */
+	public function issue_token( int $user_id, string $email ): array {
+		$raw     = $this->random_token();
+		$hash    = hash( 'sha256', $raw );
+		$expires = $this->now() + self::TOKEN_TTL;
+		$this->write_token(
+			$user_id,
+			array(
+				'hash'    => $hash,
+				'email'   => Ledger::customer_key( $email ),
+				'expires' => $expires,
+				'used'    => 0,
+				'created' => $this->now(),
+			)
+		);
+		return array(
+			'raw'     => $raw,
+			'hash'    => $hash,
+			'expires' => $expires,
+		);
+	}
+
+	/**
+	 * Check a link token.
+	 *
+	 * @param int    $user_id User id from the link.
+	 * @param string $raw     Raw token from the link.
+	 * @return string ok|invalid|expired|used
+	 */
+	public function verify( int $user_id, string $raw ): string {
+		if ( $user_id <= 0 || ! preg_match( '/^[a-f0-9]{64}$/', $raw ) ) {
+			return self::RESULT_INVALID;
+		}
+		$token = $this->read_token( $user_id );
+		if ( ! $token || empty( $token['hash'] ) || ! hash_equals( (string) $token['hash'], hash( 'sha256', $raw ) ) ) {
+			return self::RESULT_INVALID;
+		}
+		if ( ! empty( $token['used'] ) ) {
+			return self::RESULT_USED;
+		}
+		if ( $this->now() > (int) ( $token['expires'] ?? 0 ) ) {
+			return self::RESULT_EXPIRED;
+		}
+		// Bound to the email it was sent to: an account email change voids it.
+		$user = $this->get_user( $user_id );
+		if ( ! $user || Ledger::customer_key( (string) $user->user_email ) !== (string) ( $token['email'] ?? '' ) ) {
+			return self::RESULT_INVALID;
+		}
+		return self::RESULT_OK;
+	}
+
+	// ── URLs ──────────────────────────────────────────────────────────────
+
+	/**
+	 * The claim link.
+	 *
+	 * @param int    $user_id User id.
+	 * @param string $raw     Raw token.
+	 * @return string
+	 */
+	public function claim_url( int $user_id, string $raw ): string {
+		return self::with_query(
+			$this->claim_base_url(),
+			array(
+				'uid'   => $user_id,
+				'token' => $raw,
+			)
+		);
+	}
+
+	/**
+	 * The account credit page, with `?credit_claim={status}` on failure.
+	 *
+	 * @param string|null $status invalid|expired|used, or null on success.
+	 * @return string
+	 */
+	public function account_url( $status ): string {
+		$storefront = rtrim( (string) get_option( 'storedash_storefront_url', '' ), '/' );
+		$base       = '' !== $storefront ? $storefront . self::STOREFRONT_CREDIT_PATH : $this->my_account_url();
+		return null === $status ? $base : self::with_query( $base, array( 'credit_claim' => $status ) );
+	}
+
+	/**
+	 * Append query args to a URL that may already carry some.
+	 *
+	 * @param string $url  URL.
+	 * @param array  $args Args.
+	 * @return string
+	 */
+	protected static function with_query( string $url, array $args ): string {
+		return $url . ( false === strpos( $url, '?' ) ? '?' : '&' ) . http_build_query( $args, '', '&', PHP_QUERY_RFC3986 );
+	}
+
+	// ── Seams (WordPress / WooCommerce) ───────────────────────────────────
+
+	/**
+	 * Whether the store has rewards credit AND claiming switched on.
+	 *
+	 * @return bool
+	 */
+	protected function claim_enabled(): bool {
+		$settings = Settings::get();
+		return ! empty( $settings['enabled'] ) && ! empty( $settings['claim_past_orders'] );
+	}
+
+	/**
+	 * Unix time.
+	 *
+	 * @return int
+	 */
+	protected function now(): int {
+		return time();
+	}
+
+	/**
+	 * 32 random bytes as hex.
+	 *
+	 * @return string
+	 */
+	protected function random_token(): string {
+		return bin2hex( random_bytes( 32 ) );
+	}
+
+	/**
+	 * User by id.
+	 *
+	 * @param int $user_id User id.
+	 * @return object|null
+	 */
+	protected function get_user( int $user_id ) {
+		$user = get_user_by( 'id', $user_id );
+		return $user ? $user : null;
+	}
+
+	/**
+	 * Stored token, or null.
+	 *
+	 * @param int $user_id User id.
+	 * @return array|null
+	 */
+	protected function read_token( int $user_id ) {
+		$token = $this->user_meta( $user_id, self::META_TOKEN );
+		return is_array( $token ) ? $token : null;
+	}
+
+	/**
+	 * Store the token.
+	 *
+	 * @param int   $user_id User id.
+	 * @param array $token   Token record.
+	 */
+	protected function write_token( int $user_id, array $token ): void {
+		update_user_meta( $user_id, self::META_TOKEN, $token );
+	}
+
+	/**
+	 * Guest orders with this billing email in the window and statuses
+	 * (the same query WooCommerce's own past-order linking uses).
+	 *
+	 * @param string   $email    Customer key.
+	 * @param int      $since    Unix time.
+	 * @param string[] $statuses Statuses.
+	 * @return \WC_Order[]
+	 */
+	protected function find_candidate_orders( string $email, int $since, array $statuses ): array {
+		$orders = wc_get_orders(
+			array(
+				'customer'     => array( array( 0, $email ) ),
+				'status'       => $statuses,
+				'date_created' => '>=' . $since,
+				'orderby'      => 'date',
+				'order'        => 'ASC',
+				'limit'        => self::MAX_ORDERS,
+				'type'         => 'shop_order',
+			)
+		);
+		return is_array( $orders ) ? $orders : array();
+	}
+
+	/**
+	 * Link a past guest order to the account, like WooCommerce's
+	 * wc_update_new_customer_past_orders() does for one order.
+	 *
+	 * @param \WC_Order $order Order.
+	 * @param object    $user  WP_User.
+	 */
+	protected function link_order( \WC_Order $order, $user ): void {
+		$order->set_customer_id( (int) $user->ID );
+		$order->add_order_note( __( 'Linked to the customer account after the customer confirmed the email (rewards credit claim).', 'storedash' ) );
+		$order->save();
+
+		if ( method_exists( $order, 'has_downloadable_item' ) && $order->has_downloadable_item() && class_exists( '\WC_Data_Store' ) && function_exists( 'wc_downloadable_product_permissions' ) ) {
+			\WC_Data_Store::load( 'customer-download' )->delete_by_order_id( $order->get_id() );
+			wc_downloadable_product_permissions( $order->get_id(), true );
+		}
+
+		// phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- WooCommerce's own hook, fired like wc_update_new_customer_past_orders().
+		do_action( 'woocommerce_update_new_customer_past_order', $order->get_id(), $user );
+	}
+
+	/**
+	 * First name for the email: account, then billing profile, then the
+	 * latest order's billing name.
+	 *
+	 * @param object      $user   WP_User.
+	 * @param \WC_Order[] $orders Eligible orders (oldest first).
+	 * @return string
+	 */
+	protected function first_name( $user, array $orders ): string {
+		$name = trim( (string) ( $user->first_name ?? '' ) );
+		if ( '' === $name ) {
+			$name = trim( (string) $this->user_meta( (int) $user->ID, 'billing_first_name' ) );
+		}
+		if ( '' === $name && ! empty( $orders ) ) {
+			$name = trim( (string) end( $orders )->get_billing_first_name() );
+		}
+		return $name;
+	}
+
+	/**
+	 * One user meta value.
+	 *
+	 * @param int    $user_id User id.
+	 * @param string $key     Meta key.
+	 * @return mixed
+	 */
+	protected function user_meta( int $user_id, string $key ) {
+		return get_user_meta( $user_id, $key, true );
+	}
+
+	/**
+	 * Base REST URL of the claim route.
+	 *
+	 * @return string
+	 */
+	protected function claim_base_url(): string {
+		return rest_url( 'storedash/v1/credit/claim' );
+	}
+
+	/**
+	 * WooCommerce My Account URL (home when there is none).
+	 *
+	 * @return string
+	 */
+	protected function my_account_url(): string {
+		$url = function_exists( 'wc_get_page_permalink' ) ? (string) wc_get_page_permalink( 'myaccount' ) : '';
+		return '' !== $url ? $url : home_url( '/' );
+	}
+
+	/**
+	 * Store currency.
+	 *
+	 * @return string
+	 */
+	protected function currency(): string {
+		return get_woocommerce_currency();
+	}
+
+	/**
+	 * Send the webhook.
+	 *
+	 * @param array $claim Claim object.
+	 * @return bool
+	 */
+	protected function send_webhook( array $claim ): bool {
+		return Credit_Webhook::send_claim_requested( $claim );
+	}
+
+	/**
+	 * Count one request for an IP; false once it is over the limit.
+	 *
+	 * @param string $ip Client IP.
+	 * @return bool
+	 */
+	protected function rate_limit_ok( string $ip ): bool {
+		$key   = 'storedash_credit_claim_rl_' . md5( $ip );
+		$count = (int) get_transient( $key );
+		if ( $count >= self::RATE_MAX ) {
+			return false;
+		}
+		set_transient( $key, $count + 1, self::RATE_WINDOW );
+		return true;
+	}
+}

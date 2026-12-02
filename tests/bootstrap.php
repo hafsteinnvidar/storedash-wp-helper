@@ -126,12 +126,16 @@ if ( ! class_exists( 'Fake_WC_Cart' ) ) {
 
 if ( ! function_exists( 'WC' ) ) {
 	/**
-	 * Minimal WC() accessor returning an object whose `cart` is the test double.
+	 * Minimal WC() accessor returning an object whose `cart` is the test double
+	 * and whose `session` is `$GLOBALS['__test_wc_session']` (null = none).
 	 *
 	 * @return object
 	 */
 	function WC() {
-		return (object) array( 'cart' => $GLOBALS['__test_wc_cart'] );
+		return (object) array(
+			'cart'    => $GLOBALS['__test_wc_cart'],
+			'session' => $GLOBALS['__test_wc_session'] ?? null,
+		);
 	}
 }
 

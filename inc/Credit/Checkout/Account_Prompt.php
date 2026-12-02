@@ -2,9 +2,9 @@
 /**
  * Nudges guests to create an account at checkout while rewards credit is on.
  *
- * Credit is earned by email (guests included) but can only be SPENT by a
- * logged-in shopper, so a guest who never registers can never use what they
- * earned. While the feature is enabled this class:
+ * Only accounts earn and spend rewards credit (a guest order earns nothing),
+ * so a shopper who checks out as a guest gets no credit for that order. While
+ * the feature is enabled this class:
  *
  *  - forces WooCommerce's "Allow customers to create an account during
  *    checkout" on (classic, blocks and the Store API `create_account` flag all
@@ -62,10 +62,18 @@ class Account_Prompt {
 	 * `woocommerce_registration_generate_password` → 'no' while credit is on,
 	 * so checkout shows a password field instead of emailing a set-password link.
 	 *
+	 * Checkout only (page render + wc-ajax checkout, both define
+	 * WOOCOMMERCE_CHECKOUT): the option is also read by the wc/v3 customers
+	 * route (makes `password` required), stock-alert signups and the My Account
+	 * register form, which must keep the merchant's setting (audit 2026-12-02 CI-1).
+	 *
 	 * @param mixed $pre Short-circuit value (false = read the option).
 	 * @return mixed
 	 */
 	public function force_manual_password( $pre ) {
+		if ( ! function_exists( 'is_checkout' ) || ! is_checkout() ) {
+			return $pre;
+		}
 		return Settings::is_enabled() ? 'no' : $pre;
 	}
 

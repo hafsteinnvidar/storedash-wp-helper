@@ -100,7 +100,7 @@ class StoreDash_Bootstrap {
 	private function maybe_create_tables(): void {
 		// Use a version flag to avoid checking on every single request
 		$db_version      = get_option( 'storedash_db_schema_version', '0' );
-		$current_version = '1.14.0'; // Bumped: credit ledger `revision` column (credit db 1.1.0)
+		$current_version = '1.15.0'; // Bumped: credit ledger idx_user_id (credit db 1.2.0)
 
 		if ( version_compare( $db_version, $current_version, '>=' ) ) {
 			return; // Already up to date

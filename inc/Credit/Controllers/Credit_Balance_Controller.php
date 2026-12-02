@@ -57,6 +57,9 @@ class Credit_Balance_Controller extends Abstract_Credit_Controller {
 		if ( '' === $key ) {
 			return $this->error( 'storedash_credit_no_email', 'Customer has no email', 400 );
 		}
-		return rest_ensure_response( $this->balance_payload( $key ) );
+		// The account's own rows only (by user id): guest credit under the same
+		// email is not this account's until claimed (audit 2026-12-02 MF-5),
+		// and an account email change never strands the balance (MF-8).
+		return rest_ensure_response( $this->balance_payload_for_user( $user_id, $key ) );
 	}
 }

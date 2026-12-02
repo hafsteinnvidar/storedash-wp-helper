@@ -15,6 +15,11 @@
  * Cancelling an order that earned credit reverses what is still unspent on its
  * earn row (`woocommerce_order_status_cancelled`). idem `reverse_cancel:{order_id}:{n}`
  *
+ * A fully credit-paid order (total 0) can only get 0-amount refunds. When such
+ * a refund returns line items and `refund_credit_as_credit` is on, the
+ * returned items' share of the spent credit goes back (Spend_Handler::release_share).
+ *                                                idem `release_refund:{refund_id}`
+ *
  * @package StoreDash\Credit\Engine
  * @since   1.17.0
  */
@@ -45,12 +50,33 @@ class Refund_Handler {
 	protected $ledger;
 
 	/**
+	 * Spend handler (releases credit for returned items).
+	 *
+	 * @var Spend_Handler|null
+	 */
+	protected $spend;
+
+	/**
 	 * Constructor.
 	 *
-	 * @param Ledger|null $ledger Ledger.
+	 * @param Ledger|null        $ledger Ledger.
+	 * @param Spend_Handler|null $spend  Spend handler (lazily created when null).
 	 */
-	public function __construct( $ledger = null ) {
+	public function __construct( $ledger = null, $spend = null ) {
 		$this->ledger = $ledger ? $ledger : new Ledger();
+		$this->spend  = $spend;
+	}
+
+	/**
+	 * Spend handler.
+	 *
+	 * @return Spend_Handler
+	 */
+	protected function spend(): Spend_Handler {
+		if ( ! $this->spend ) {
+			$this->spend = new Spend_Handler( $this->ledger, new Eligibility() );
+		}
+		return $this->spend;
 	}
 
 	/**
@@ -59,6 +85,7 @@ class Refund_Handler {
 	public function register_hooks(): void {
 		add_action( 'woocommerce_order_refunded', array( $this, 'on_refund' ), 20, 2 );
 		add_action( 'woocommerce_order_status_cancelled', array( $this, 'on_cancelled' ), 20, 1 );
+		add_action( 'woocommerce_order_status_refunded', array( $this, 'on_status_refunded' ), 20, 1 );
 	}
 
 	/**
@@ -79,6 +106,18 @@ class Refund_Handler {
 		$refund_amt  = abs( (float) $refund->get_amount() );
 		$order_total = (float) $order->get_total();
 		if ( $refund_amt <= 0 ) {
+			// Fully credit-paid order: the returned items' share of the earned
+			// credit is reversed (CI-5) and, with refund_credit_as_credit, their
+			// share of the spent credit comes back (MF-7) — per refund.
+			if ( $order_total <= 0 ) {
+				$share = self::item_share( $order, $refund );
+				if ( $share > 0 ) {
+					$this->reverse_earned_share( $order, $refund, $share, $decimals );
+				}
+				if ( ! empty( $settings['refund_credit_as_credit'] ) ) {
+					$this->release_returned_items( $order, $refund, $decimals );
+				}
+			}
 			return;
 		}
 
@@ -89,6 +128,64 @@ class Refund_Handler {
 		if ( ! empty( $settings['refund_credit_as_credit'] ) ) {
 			$this->refund_as_credit( $order, $refund, $share, $decimals );
 		}
+	}
+
+	/**
+	 * Release the returned items' share of the credit a fully credit-paid order spent.
+	 *
+	 * @param \WC_Order        $order    Order (total 0).
+	 * @param \WC_Order_Refund $refund   0-amount refund.
+	 * @param int              $decimals Price decimals.
+	 */
+	protected function release_returned_items( \WC_Order $order, \WC_Order_Refund $refund, int $decimals ): void {
+		$applied = (float) $order->get_meta( Spend_Handler::META_APPLIED, true );
+		if ( $applied <= 0 || '' === (string) $order->get_meta( Spend_Handler::META_SPEND_ID, true ) ) {
+			return;
+		}
+		$share = self::item_share( $order, $refund );
+		if ( $share <= 0 ) {
+			return;
+		}
+		$this->spend()->release_share( $order, Money::round( $applied * $share, 'nearest', $decimals ), 'release_refund:' . $refund->get_id() );
+	}
+
+	/**
+	 * Share of the order's goods a refund returns (0..1): Σ(|qty| × parent line
+	 * subtotal ÷ parent qty) ÷ Σ line subtotals. Only line items count
+	 * (shipping / fee lines are ignored); the parent line is the refund item's
+	 * `_refunded_item_id`.
+	 *
+	 * @param \WC_Order        $order  Order.
+	 * @param \WC_Order_Refund $refund Refund.
+	 * @return float
+	 */
+	public static function item_share( $order, $refund ): float {
+		$total = 0.0;
+		foreach ( (array) $order->get_items( 'line_item' ) as $line ) {
+			$total += max( 0.0, (float) $line->get_subtotal() );
+		}
+		if ( $total <= 0 ) {
+			return 0.0;
+		}
+
+		$returned = 0.0;
+		foreach ( (array) $refund->get_items( 'line_item' ) as $item ) {
+			$qty = abs( (float) $item->get_quantity() );
+			if ( $qty <= 0 ) {
+				continue;
+			}
+			$parent = $order->get_item( (int) $item->get_meta( '_refunded_item_id', true ) );
+			if ( ! $parent ) {
+				continue;
+			}
+			$parent_qty = abs( (float) $parent->get_quantity() );
+			if ( $parent_qty <= 0 ) {
+				continue;
+			}
+			$returned += min( $qty, $parent_qty ) * max( 0.0, (float) $parent->get_subtotal() ) / $parent_qty;
+		}
+
+		return max( 0.0, min( 1.0, $returned / $total ) );
 	}
 
 	/**
@@ -128,22 +225,73 @@ class Refund_Handler {
 		$base       = (float) $order->get_total() - (float) $order->get_meta( Earn_Handler::META_EARNED_REFUNDED_BASE, true );
 		$earn_share = $base > 0 ? self::share( abs( (float) $refund->get_amount() ), $base ) : $share;
 
-		$amount = Money::round( $earned * $earn_share, 'nearest', $decimals );
+		$this->write_reverse( $order, $earn_id, Money::round( $earned * $earn_share, 'nearest', $decimals ), 'reverse:' . $refund->get_id(), $refund->get_id() );
+	}
+
+	/**
+	 * Fully credit-paid order (total 0), 0-amount refund returning items:
+	 * reverse the returned items' share of the earned credit. Same idem as a
+	 * money refund (`reverse:{refund_id}`), so cancel accounting counts it.
+	 *
+	 * @param \WC_Order        $order    Order (total 0).
+	 * @param \WC_Order_Refund $refund   Refund.
+	 * @param float            $share    Returned item share (0..1).
+	 * @param int              $decimals Price decimals.
+	 */
+	protected function reverse_earned_share( \WC_Order $order, \WC_Order_Refund $refund, float $share, int $decimals ): void {
+		$earned  = (float) $order->get_meta( Earn_Handler::META_EARNED, true );
+		$earn_id = (int) $order->get_meta( Earn_Handler::META_EARNED_ID, true );
+		if ( $earned <= 0 || $earn_id <= 0 ) {
+			return;
+		}
+		$this->write_reverse( $order, $earn_id, Money::round( $earned * $share, 'nearest', $decimals ), 'reverse:' . $refund->get_id(), $refund->get_id() );
+	}
+
+	/**
+	 * Refunded status on a fully credit-paid order (total 0). WooCommerce never
+	 * fires a money refund for it, so with no item refunds (manual whole-order
+	 * flip) the earned credit is reversed here — what is still unspent on the
+	 * earn row (audit 2026-12-02 CI-5). Item returns are handled per refund in
+	 * on_refund. Runs whatever `refund_credit_as_credit` says, like on_refund.
+	 *
+	 * @param int $order_id Order id.
+	 */
+	public function on_status_refunded( $order_id ): void {
+		$order = wc_get_order( $order_id );
+		if ( ! $order instanceof \WC_Order || (float) $order->get_total() > 0 ) {
+			return;
+		}
+		$earned  = (float) $order->get_meta( Earn_Handler::META_EARNED, true );
+		$earn_id = (int) $order->get_meta( Earn_Handler::META_EARNED_ID, true );
+		if ( $earned <= 0 || $earn_id <= 0 || Spend_Handler::has_item_refunds( $order ) ) {
+			return;
+		}
+		$this->write_reverse( $order, $earn_id, $earned, 'reverse_refunded:' . $order->get_id(), null );
+	}
+
+	/**
+	 * Write an earn reversal (capped by the ledger at what is unspent), with
+	 * an order note and the `credit.reversed` webhook when created.
+	 *
+	 * @param \WC_Order $order     Order.
+	 * @param int       $earn_id   Earn row id.
+	 * @param float     $amount    Amount to reverse.
+	 * @param string    $idem_key  Idempotency key.
+	 * @param int|null  $refund_id Refund id (null = status change).
+	 */
+	protected function write_reverse( \WC_Order $order, int $earn_id, float $amount, string $idem_key, ?int $refund_id ): void {
 		if ( $amount <= 0 ) {
 			return;
 		}
-
-		$result = $this->ledger->reverse_earn(
-			$earn_id,
-			$amount,
-			'reverse:' . $refund->get_id(),
-			array(
-				'refund_id' => $refund->get_id(),
-				'order_id'  => $order->get_id(),
-				'user_id'   => $order->get_customer_id() ? (int) $order->get_customer_id() : null,
-			)
+		$args = array(
+			'order_id' => $order->get_id(),
+			'user_id'  => $order->get_customer_id() ? (int) $order->get_customer_id() : null,
 		);
+		if ( null !== $refund_id ) {
+			$args = array( 'refund_id' => $refund_id ) + $args;
+		}
 
+		$result = $this->ledger->reverse_earn( $earn_id, $amount, $idem_key, $args );
 		if ( null === $result ) {
 			return;
 		}
@@ -203,7 +351,7 @@ class Refund_Handler {
 		}
 
 		$taken = $result ? abs( (float) $result['row']->amount ) : 0.0;
-		$fully = $taken + $this->refund_reversed_total( $order ) >= $earned - 0.0001;
+		$fully = $taken + $this->refund_reversed_total( $order, $earn_id ) >= $earned - 0.0001;
 		$order->update_meta_data( Earn_Handler::META_EARN_CANCELS, $n );
 		if ( $fully ) {
 			$order->delete_meta_data( Earn_Handler::META_EARNED );
@@ -230,18 +378,26 @@ class Refund_Handler {
 	}
 
 	/**
-	 * Earned credit already reversed by the order's refunds (`reverse:{refund_id}` rows).
+	 * Earned credit the order's refunds (`reverse:{refund_id}` rows) already
+	 * reversed from THIS earn row. Reversals that hit an earlier earn (before a
+	 * cancel + reopen) do not count (audit 2026-12-02 CI-4).
 	 *
-	 * @param \WC_Order $order Order.
+	 * @param \WC_Order $order   Order.
+	 * @param int       $earn_id Current earn row id.
 	 * @return float
 	 */
-	protected function refund_reversed_total( \WC_Order $order ): float {
+	protected function refund_reversed_total( \WC_Order $order, int $earn_id ): float {
 		$total = 0.0;
 		foreach ( $order->get_refunds() as $refund ) {
 			$row = $this->ledger->find_by_idem( 'reverse:' . $refund->get_id() );
-			if ( $row ) {
-				$total += abs( (float) $row->amount );
+			if ( ! $row ) {
+				continue;
 			}
+			$meta = json_decode( (string) $row->meta, true );
+			if ( ! is_array( $meta ) || ! isset( $meta['allocated'] ) || ! is_array( $meta['allocated'] ) || ! array_key_exists( $earn_id, $meta['allocated'] ) ) {
+				continue;
+			}
+			$total += abs( (float) $row->amount );
 		}
 		return $total;
 	}

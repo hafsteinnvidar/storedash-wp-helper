@@ -14,11 +14,18 @@
  * Every write is idempotent via the UNIQUE `idem_key` column: a second call with
  * the same key returns the existing row and touches nothing.
  *
- * Every write that inserts a row or changes remaining / meta also sets the
+ * Every write that inserts a row or changes remaining / meta / customer_key sets the
  * row's `revision` = GREATEST(revision + 1, now in UNIX microseconds) in SQL,
  * so it rises on every change even under clock skew. Webhooks (row and each
  * affected[] entry) and the credit/ledger feed carry it; the Storedash mirror
  * applies only newer revisions and reconciles via feed_since_revision().
+ *
+ * Credit belongs to the account: shopper paths (credit/me, cart state,
+ * checkout reserve) read and consume through the `*_for_user()` variants,
+ * which select rows by `user_id`. The email-keyed variants stay for the
+ * merchant routes (`credit/balance?email=`, adjust by email) and the feed.
+ * `customer_key` is still written on every row (merchant views, webhooks,
+ * Supabase mirror) and follows account email changes via rekey_user().
  *
  * Storage access goes through the protected `db_*` primitives so the FIFO /
  * idempotency logic can be unit-tested against an in-memory double.
@@ -49,6 +56,11 @@ class Ledger {
 	const TYPE_SPEND   = 'spend';
 	const TYPE_REVERSE = 'reverse';
 	const TYPE_EXPIRE  = 'expire';
+
+	/**
+	 * Rows one expiry batch selects (db_due_rows LIMIT).
+	 */
+	const EXPIRE_BATCH = 500;
 	const TYPE_MANUAL  = 'manual';
 	const TYPE_ADJUST  = 'adjust';
 	const TYPE_MIGRATE = 'migrate';
@@ -76,16 +88,6 @@ class Ledger {
 		global $wpdb;
 		$this->table    = isset( $wpdb->prefix ) ? $wpdb->prefix . 'storedash_credit_ledger' : 'storedash_credit_ledger';
 		$this->currency = null !== $currency ? (string) $currency : ( function_exists( 'get_woocommerce_currency' ) ? get_woocommerce_currency() : '' );
-	}
-
-	/**
-	 * Fully-qualified table name.
-	 *
-	 * @return string
-	 */
-	public static function table_name(): string {
-		global $wpdb;
-		return $wpdb->prefix . 'storedash_credit_ledger';
 	}
 
 	/**
@@ -140,7 +142,17 @@ class Ledger {
 	 * @return array|null { amount: float, at: string (UTC MySQL) } or null.
 	 */
 	public function expiring_next( string $customer_key ) {
-		foreach ( $this->open_rows( $customer_key ) as $row ) {
+		return $this->first_expiring( $this->open_rows( $customer_key ) );
+	}
+
+	/**
+	 * First row with an expiry in a FIFO-ordered open-rows list.
+	 *
+	 * @param object[] $rows Open rows.
+	 * @return array|null { amount, at } or null.
+	 */
+	protected function first_expiring( array $rows ) {
+		foreach ( $rows as $row ) {
 			if ( ! empty( $row->expires_at ) ) {
 				return array(
 					'amount' => (float) $row->remaining,
@@ -176,6 +188,95 @@ class Ledger {
 			return array();
 		}
 		return $this->db_rows_for_customer( $customer_key, $limit );
+	}
+
+	/**
+	 * Balance + soonest expiry from ONE read of the open rows (audit
+	 * 2026-12-02 CI-24). remaining is DECIMAL(19,4), so the rounded PHP sum
+	 * equals SQL SUM.
+	 *
+	 * @param string $customer_key Customer key.
+	 * @return array { balance: float, expiring_next: array|null }
+	 */
+	public function open_summary( string $customer_key ): array {
+		return $this->summarize( $this->open_rows( $customer_key ) );
+	}
+
+	/**
+	 * open_summary() for an account (rows stamped with its user id).
+	 *
+	 * @param int $user_id WordPress user id.
+	 * @return array { balance: float, expiring_next: array|null }
+	 */
+	public function open_summary_for_user( int $user_id ): array {
+		return $this->summarize( $this->open_rows_for_user( $user_id ) );
+	}
+
+	/**
+	 * Sum + first expiring of FIFO-ordered open rows.
+	 *
+	 * @param object[] $rows Open rows.
+	 * @return array { balance: float, expiring_next: array|null }
+	 */
+	protected function summarize( array $rows ): array {
+		$sum = 0.0;
+		foreach ( $rows as $row ) {
+			$sum += (float) $row->remaining;
+		}
+		return array(
+			'balance'       => round( $sum, 4 ),
+			'expiring_next' => $this->first_expiring( $rows ),
+		);
+	}
+
+	/**
+	 * Spendable balance of an account (rows stamped with its user id).
+	 *
+	 * @param int $user_id WordPress user id.
+	 * @return float
+	 */
+	public function balance_for_user( int $user_id ): float {
+		if ( $user_id <= 0 ) {
+			return 0.0;
+		}
+		return round( $this->db_sum_open_for_user( $user_id, $this->now() ), 4 );
+	}
+
+	/**
+	 * Soonest-expiring open credit of an account.
+	 *
+	 * @param int $user_id WordPress user id.
+	 * @return array|null { amount: float, at: string (UTC MySQL) } or null.
+	 */
+	public function expiring_next_for_user( int $user_id ) {
+		return $this->first_expiring( $this->open_rows_for_user( $user_id ) );
+	}
+
+	/**
+	 * Open credit rows of an account, FIFO order.
+	 *
+	 * @param int $user_id WordPress user id.
+	 * @return object[]
+	 */
+	public function open_rows_for_user( int $user_id ): array {
+		if ( $user_id <= 0 ) {
+			return array();
+		}
+		return $this->db_open_rows_for_user( $user_id, $this->now(), false );
+	}
+
+	/**
+	 * Latest ledger entries of an account.
+	 *
+	 * @param int $user_id WordPress user id.
+	 * @param int $limit   Max rows.
+	 * @return object[]
+	 */
+	public function entries_for_user( int $user_id, int $limit = 50 ): array {
+		if ( $user_id <= 0 ) {
+			return array();
+		}
+		return $this->db_rows_for_user( $user_id, $limit );
 	}
 
 	/**
@@ -298,6 +399,41 @@ class Ledger {
 	 *                        WP_Error 'storedash_credit_insufficient' when balance < amount.
 	 */
 	public function consume( string $customer_key, float $amount, array $args ) {
+		return $this->consume_scoped( $customer_key, null, $amount, $args );
+	}
+
+	/**
+	 * Consume an account's credit FIFO (checkout spend, merchant adjust).
+	 *
+	 * Only rows stamped with this user id are touched, so credit sitting under
+	 * the same email without the account (an unclaimed guest row) can never be
+	 * spent by whoever registered that email.
+	 *
+	 * @param int    $user_id      WordPress user id (> 0).
+	 * @param string $customer_key Key written on the new row (the account email).
+	 * @param float  $amount       Positive amount to consume.
+	 * @param array  $args         As consume(); user_id is forced to $user_id.
+	 * @return array|WP_Error Same shape as consume().
+	 */
+	public function consume_for_user( int $user_id, string $customer_key, float $amount, array $args ) {
+		if ( $user_id <= 0 ) {
+			return new WP_Error( 'storedash_credit_invalid', 'user_id is required' );
+		}
+		$args['user_id'] = $user_id;
+		return $this->consume_scoped( $customer_key, $user_id, $amount, $args );
+	}
+
+	/**
+	 * Shared consume body. Open rows come from the user id when given,
+	 * otherwise from the customer key.
+	 *
+	 * @param string   $customer_key Customer key (written on the new row).
+	 * @param int|null $user_id      Scope to this account's rows; null = by key.
+	 * @param float    $amount       Positive amount.
+	 * @param array    $args         See consume().
+	 * @return array|WP_Error
+	 */
+	protected function consume_scoped( string $customer_key, ?int $user_id, float $amount, array $args ) {
 		$amount = round( $amount, 4 );
 		if ( '' === $customer_key || empty( $args['idem_key'] ) ) {
 			return new WP_Error( 'storedash_credit_invalid', 'customer_key and idem_key are required' );
@@ -321,7 +457,9 @@ class Ledger {
 				return $this->result( $existing, $this->affected_from_meta( $existing ), false );
 			}
 
-			$open      = $this->db_open_rows( $customer_key, $this->now(), true );
+			$open      = null === $user_id
+				? $this->db_open_rows( $customer_key, $this->now(), true )
+				: $this->db_open_rows_for_user( $user_id, $this->now(), true );
 			$available = 0.0;
 			foreach ( $open as $row ) {
 				$available += (float) $row->remaining;
@@ -368,7 +506,8 @@ class Ledger {
 	}
 
 	/**
-	 * Release the credit consumed by an order (cancelled / failed order).
+	 * Release the credit consumed by an order (cancelled / failed order), or
+	 * part of it (items returned on a fully credit-paid order).
 	 *
 	 * Restores `remaining` on exactly the rows the spend row took from (rows
 	 * that have since expired are not restored — that credit is gone) and
@@ -376,14 +515,20 @@ class Ledger {
 	 * what was actually restored (0 when everything expired; the row is still
 	 * written so the spend is marked released).
 	 *
+	 * What earlier partial releases already gave back is tracked per touched
+	 * row in the spend's meta (`partial_restored`), so neither a later partial
+	 * nor the final full release restores the same credit twice. A partial
+	 * release marks the spend released (and its row meta `final`) only once
+	 * everything it took is back.
+	 *
 	 * @param int        $order_id Order id.
-	 * @param string     $idem_key Idempotency key (release:{order_id}[:n]).
+	 * @param string     $idem_key Idempotency key (release:{order_id}[:n], release_refund:{refund_id}).
 	 * @param array      $args     user_id, note.
-	 * @param float|null $cap      Restore at most this much in total (part already
-	 *                             returned as refund credit); null = everything.
+	 * @param float|null $cap      Restore at most this much in total; null = everything still held.
+	 * @param bool       $partial  Partial release: leave the spend unreleased unless it is all back.
 	 * @return array|WP_Error|null { row, affected, created }; null when nothing to release.
 	 */
-	public function release_order( int $order_id, string $idem_key, array $args = array(), ?float $cap = null ) {
+	public function release_order( int $order_id, string $idem_key, array $args = array(), ?float $cap = null, bool $partial = false ) {
 		$existing = $this->db_find_by_idem( $idem_key );
 		if ( $existing ) {
 			return $this->result( $existing, $this->affected_from_meta( $existing ), false );
@@ -397,15 +542,27 @@ class Ledger {
 		$this->db_begin();
 		try {
 			$allocation = $this->affected_from_meta( $spend, 'allocated' );
-			$affected   = array();
-			$restored   = 0.0;
-			$per_row    = array();
-			$cap_left   = null === $cap ? null : round( max( 0.0, $cap ), 4 );
-			$now        = $this->now();
+			$spend_meta = $this->decode_meta( $spend );
+			$before     = array();
+			if ( isset( $spend_meta['partial_restored'] ) && is_array( $spend_meta['partial_restored'] ) ) {
+				foreach ( $spend_meta['partial_restored'] as $id => $amt ) {
+					$before[ (int) $id ] = (float) $amt;
+				}
+			}
+			$affected = array();
+			$restored = 0.0;
+			$per_row  = array();
+			$clawed   = array();
+			$cap_left = null === $cap ? null : round( max( 0.0, $cap ), 4 );
+			$now      = $this->now();
 
 			foreach ( $allocation as $row_id => $taken ) {
 				if ( null !== $cap_left && $cap_left <= Money::EPSILON ) {
 					break;
+				}
+				$held = round( (float) $taken - ( $before[ (int) $row_id ] ?? 0.0 ), 4 );
+				if ( $held <= Money::EPSILON ) {
+					continue; // Already given back by an earlier partial release.
 				}
 				$earn = $this->db_get( (int) $row_id, true );
 				if ( ! $earn ) {
@@ -414,24 +571,52 @@ class Ledger {
 				if ( ! empty( $earn->expires_at ) && $earn->expires_at <= $now ) {
 					continue; // Expired meanwhile — cannot come back.
 				}
-				$give = null === $cap_left ? (float) $taken : round( min( (float) $taken, $cap_left ), 4 );
+				$give = null === $cap_left ? $held : round( min( $held, $cap_left ), 4 );
 				if ( null !== $cap_left ) {
 					$cap_left = round( $cap_left - $give, 4 );
 				}
-				$new_remaining            = round( (float) $earn->remaining + $give, 4 );
-				$revision                 = $this->db_update_remaining( (int) $row_id, $new_remaining );
-				$affected[]               = $this->affected_entry( (int) $row_id, $new_remaining, $revision );
 				$per_row[ (int) $row_id ] = $give;
-				$restored                += $give;
+
+				// Credit its earning order's refund/cancel could not claw back
+				// (it was spent here) is kept now instead of restored (CI-6).
+				$earn_meta     = $this->decode_meta( $earn );
+				$owed          = round( (float) ( $earn_meta['clawback_owed'] ?? 0 ), 4 );
+				$net           = $owed > Money::EPSILON ? round( min( $give, $owed ), 4 ) : 0.0;
+				$back          = round( $give - $net, 4 );
+				$new_remaining = round( (float) $earn->remaining + $back, 4 );
+				if ( $net > 0 ) {
+					$earn_meta['clawback_owed'] = round( $owed - $net, 4 );
+					$clawed[ (int) $row_id ]    = $net;
+					$revision                   = $back > 0
+						? $this->db_update_remaining_meta( (int) $row_id, $new_remaining, $earn_meta )
+						: $this->db_update_meta( (int) $row_id, $earn_meta );
+				} else {
+					$revision = $this->db_update_remaining( (int) $row_id, $new_remaining );
+				}
+				$restored  += $back;
+				$affected[] = $this->affected_entry( (int) $row_id, $new_remaining, $revision );
 			}
+
+			$after = $before;
+			foreach ( $per_row as $id => $give ) {
+				$after[ $id ] = round( ( $after[ $id ] ?? 0.0 ) + $give, 4 );
+			}
+			$final = ! $partial || round( array_sum( $allocation ) - array_sum( $after ), 4 ) <= Money::EPSILON;
 
 			$meta = array(
 				'released_spend_id' => (int) $spend->id,
-				'allocated'         => null === $cap ? $allocation : $per_row,
+				'allocated'         => ( null === $cap && empty( $before ) ) ? $allocation : $per_row,
 				'restored'          => $restored,
 			);
 			if ( null !== $cap ) {
 				$meta['cap'] = round( $cap, 4 );
+			}
+			if ( ! empty( $clawed ) ) {
+				$meta['clawed_on_release'] = $clawed;
+			}
+			if ( $partial ) {
+				$meta['partial'] = true;
+				$meta['final']   = $final;
 			}
 			$row_args = array(
 				'customer_key' => $spend->customer_key,
@@ -449,8 +634,12 @@ class Ledger {
 				return $existing ? $this->result( $existing, $this->affected_from_meta( $existing ), false ) : new WP_Error( 'storedash_credit_db', 'Failed to insert ledger row' );
 			}
 
-			$spend_meta             = $this->decode_meta( $spend );
-			$spend_meta['released'] = (int) $id;
+			if ( $partial || ! empty( $before ) ) {
+				$spend_meta['partial_restored'] = $after;
+			}
+			if ( $final ) {
+				$spend_meta['released'] = (int) $id;
+			}
 			$this->db_update_meta( (int) $spend->id, $spend_meta );
 
 			$this->db_commit();
@@ -466,6 +655,12 @@ class Ledger {
 	 *
 	 * Decrements the earn row's `remaining` (capped at what is left) and writes a
 	 * negative `reverse` row.
+	 *
+	 * What could not be taken because it was already spent is remembered on the
+	 * earn row (meta `clawback_owed`, a target capped at what was never
+	 * reversed; `reversed_total`; `clawback_keys` per idem key so a replay adds
+	 * nothing). When the spend that used it is later released, release_order()
+	 * keeps that part instead of restoring it (audit 2026-12-02 CI-6).
 	 *
 	 * @param int    $earn_row_id Earn row id.
 	 * @param float  $amount      Requested claw-back (positive).
@@ -486,14 +681,25 @@ class Ledger {
 				$this->db_rollback();
 				return null;
 			}
-			$take = round( min( (float) $earn->remaining, max( 0.0, $amount ) ), 4 );
-			if ( $take <= 0 ) {
+			if ( ! empty( $earn->expires_at ) && $earn->expires_at <= $this->now() ) {
+				// Expired (maybe not swept yet): worthless, nothing to claw back (CI-7).
 				$this->db_rollback();
+				return null;
+			}
+			$take      = round( min( (float) $earn->remaining, max( 0.0, $amount ) ), 4 );
+			$earn_meta = $this->clawback_meta( $earn, $idem_key, $amount, $take );
+			if ( $take <= 0 ) {
+				if ( null === $earn_meta ) {
+					$this->db_rollback();
+					return null;
+				}
+				$this->db_update_meta( $earn_row_id, $earn_meta );
+				$this->db_commit();
 				return null;
 			}
 
 			$new_remaining = round( (float) $earn->remaining - $take, 4 );
-			$revision      = $this->db_update_remaining( $earn_row_id, $new_remaining );
+			$revision      = $this->db_update_remaining_meta( $earn_row_id, $new_remaining, $earn_meta );
 
 			$row_args = array(
 				'customer_key' => $earn->customer_key,
@@ -526,7 +732,7 @@ class Ledger {
 	}
 
 	/**
-	 * Expire every credit-holding row whose expiry has passed.
+	 * Expire one batch of credit-holding rows whose expiry has passed.
 	 *
 	 * Bookkeeping only — the balance query already ignores expired rows. Writes
 	 * one `expire` row per earn row (idem expire:{earn_id}) and zeroes `remaining`.
@@ -534,33 +740,57 @@ class Ledger {
 	 * @return array[] List of { row, affected, created } for rows expired in this run.
 	 */
 	public function expire_due(): array {
-		$results = array();
-		$now     = $this->now();
+		return $this->expire_batch()['results'];
+	}
 
-		foreach ( $this->db_due_rows( $now ) as $due ) {
+	/**
+	 * Expire at most EXPIRE_BATCH due rows.
+	 *
+	 * Each row is re-read under lock inside its transaction, so a claw-back
+	 * that landed after the batch SELECT is not counted again in the expire
+	 * row (audit 2026-12-02 CI-25).
+	 *
+	 * @return array { results: array[], selected: int, progressed: int } —
+	 *               progressed = rows expired or self-healed (CI-9: the cron
+	 *               loops while full batches make progress).
+	 */
+	public function expire_batch(): array {
+		$results    = array();
+		$now        = $this->now();
+		$due_rows   = $this->db_due_rows( $now );
+		$progressed = 0;
+
+		foreach ( $due_rows as $due ) {
 			$idem     = 'expire:' . (int) $due->id;
 			$existing = $this->db_find_by_idem( $idem );
 			if ( $existing ) {
 				// Expire row already written (previous run died mid-way): self-heal remaining.
-				$this->db_update_remaining( (int) $due->id, 0.0 );
-				continue;
-			}
-
-			$remaining = round( (float) $due->remaining, 4 );
-			if ( $remaining <= 0 ) {
+				try {
+					$this->db_update_remaining( (int) $due->id, 0.0 );
+					++$progressed;
+				} catch ( \Throwable $e ) {
+					\StoreDash_Helpers::log_message( 'Rewards credit expiry self-heal failed: ' . $e->getMessage(), 'error', array( 'row_id' => (int) $due->id ) );
+				}
 				continue;
 			}
 
 			$this->db_begin();
 			try {
+				$locked = $this->db_get( (int) $due->id, true );
+				if ( ! $locked || null === $locked->remaining || round( (float) $locked->remaining, 4 ) <= 0 ) {
+					$this->db_rollback();
+					continue;
+				}
+				$remaining = round( (float) $locked->remaining, 4 );
+
 				$revision = $this->db_update_remaining( (int) $due->id, 0.0 );
 				$id       = $this->db_insert(
 					$this->new_row(
 						array(
-							'customer_key' => $due->customer_key,
-							'user_id'      => $due->user_id,
-							'order_id'     => $due->order_id,
-							'rule_id'      => $due->rule_id,
+							'customer_key' => $locked->customer_key,
+							'user_id'      => $locked->user_id,
+							'order_id'     => $locked->order_id,
+							'rule_id'      => $locked->rule_id,
 							'idem_key'     => $idem,
 							'meta'         => array( 'allocated' => array( (int) $due->id => $remaining ) ),
 						),
@@ -574,6 +804,7 @@ class Ledger {
 					continue;
 				}
 				$this->db_commit();
+				++$progressed;
 				$results[] = $this->result(
 					$this->db_get( $id ),
 					array( $this->affected_entry( (int) $due->id, 0.0, $revision ) ),
@@ -584,7 +815,53 @@ class Ledger {
 			}
 		}
 
-		return $results;
+		return array(
+			'results'    => $results,
+			'selected'   => count( $due_rows ),
+			'progressed' => $progressed,
+		);
+	}
+
+	/**
+	 * Move an account's rows to its new email after an account email change.
+	 *
+	 * Every row stamped with the user id whose customer_key differs from the
+	 * new key gets the new key and a bumped revision, in one locked
+	 * transaction. Rows without the user id (guest rows under the old email)
+	 * are never touched: they were not proven to be this account's.
+	 *
+	 * @param int    $user_id WordPress user id.
+	 * @param string $new_key New customer key (lower-cased email).
+	 * @return object[] The changed rows as stored after the write.
+	 */
+	public function rekey_user( int $user_id, string $new_key ): array {
+		$new_key = self::customer_key( $new_key );
+		if ( $user_id <= 0 || '' === $new_key ) {
+			return array();
+		}
+
+		$this->db_begin();
+		try {
+			$ids = array();
+			foreach ( $this->db_user_rows_not_keyed( $user_id, $new_key, true ) as $row ) {
+				$this->db_update_customer_key( (int) $row->id, $new_key );
+				$ids[] = (int) $row->id;
+			}
+			$this->db_commit();
+		} catch ( \Throwable $e ) {
+			$this->db_rollback();
+			\StoreDash_Helpers::log_message( 'Rewards credit re-key failed: ' . $e->getMessage(), 'error', array( 'user_id' => $user_id ) );
+			return array();
+		}
+
+		$out = array();
+		foreach ( $ids as $id ) {
+			$row = $this->db_get( $id );
+			if ( $row ) {
+				$out[] = $row;
+			}
+		}
+		return $out;
 	}
 
 	// ── Pure helpers ──────────────────────────────────────────────────────
@@ -684,6 +961,36 @@ class Ledger {
 		}
 		$decoded = is_array( $row->meta ) ? $row->meta : json_decode( (string) $row->meta, true );
 		return is_array( $decoded ) ? $decoded : array();
+	}
+
+	/**
+	 * Earn row meta after a claw-back request, or null when nothing changes.
+	 *
+	 * @param object $earn     Locked earn row.
+	 * @param string $idem_key Claw-back idem key.
+	 * @param float  $amount   Requested claw-back.
+	 * @param float  $take     What is actually taken now.
+	 * @return array|null
+	 */
+	protected function clawback_meta( $earn, string $idem_key, float $amount, float $take ): ?array {
+		$meta = $this->decode_meta( $earn );
+		$keys = isset( $meta['clawback_keys'] ) && is_array( $meta['clawback_keys'] ) ? $meta['clawback_keys'] : array();
+		if ( array_key_exists( $idem_key, $keys ) ) {
+			return $take > 0 ? $meta : null;
+		}
+		$reversed = round( (float) ( $meta['reversed_total'] ?? 0 ), 4 );
+		$owed     = round( (float) ( $meta['clawback_owed'] ?? 0 ), 4 );
+		$short    = round( max( 0.0, $amount ) - $take, 4 );
+		$new_owed = round( max( 0.0, min( $owed + $short, (float) $earn->amount - $reversed - $take ) ), 4 );
+		if ( $take <= 0 && abs( $new_owed - $owed ) <= Money::EPSILON ) {
+			return null;
+		}
+
+		$keys[ $idem_key ]      = $short;
+		$meta['reversed_total'] = round( $reversed + $take, 4 );
+		$meta['clawback_owed']  = $new_owed;
+		$meta['clawback_keys']  = $keys;
+		return $meta;
 	}
 
 	/**
@@ -793,6 +1100,11 @@ class Ledger {
 		$suffix = $lock ? ' FOR UPDATE' : '';
 		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- table name is $wpdb->prefix + literal; suffix is a literal.
 		$row = $wpdb->get_row( $wpdb->prepare( "SELECT * FROM {$this->table} WHERE id = %d{$suffix}", $id ) );
+		if ( $lock && '' !== (string) $wpdb->last_error ) {
+			// Lock wait timeout / deadlock: InnoDB rolled the transaction back,
+			// so stop instead of carrying on in autocommit (CI-8).
+			throw new \RuntimeException( (string) $wpdb->last_error ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- DB error text; caught inside the ledger and logged / returned as WP_Error, never echoed as HTML.
+		}
 		return $row ? $row : null;
 	}
 
@@ -833,7 +1145,7 @@ class Ledger {
 	 */
 	protected function db_update_remaining( int $id, float $remaining ): ?string {
 		global $wpdb;
-		$wpdb->query(
+		$ok = $wpdb->query(
 			$wpdb->prepare(
 				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- table name is $wpdb->prefix + literal.
 				"UPDATE {$this->table} SET remaining = %f, revision = GREATEST(revision + 1, CAST(%s AS UNSIGNED)) WHERE id = %d",
@@ -842,6 +1154,35 @@ class Ledger {
 				$id
 			)
 		);
+		if ( false === $ok ) {
+			throw new \RuntimeException( (string) $wpdb->last_error ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- DB error text; caught inside the ledger and logged / returned as WP_Error, never echoed as HTML.
+		}
+		return $this->db_get_revision( $id );
+	}
+
+	/**
+	 * Set a row's `remaining` and JSON meta in one write (one revision bump).
+	 *
+	 * @param int   $id        Row id.
+	 * @param float $remaining New remaining.
+	 * @param array $meta      Meta.
+	 * @return string|null The row's revision after the write.
+	 */
+	protected function db_update_remaining_meta( int $id, float $remaining, array $meta ): ?string {
+		global $wpdb;
+		$ok = $wpdb->query(
+			$wpdb->prepare(
+				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- table name is $wpdb->prefix + literal.
+				"UPDATE {$this->table} SET remaining = %f, meta = %s, revision = GREATEST(revision + 1, CAST(%s AS UNSIGNED)) WHERE id = %d",
+				round( $remaining, 4 ),
+				wp_json_encode( $meta ),
+				$this->now_revision(),
+				$id
+			)
+		);
+		if ( false === $ok ) {
+			throw new \RuntimeException( (string) $wpdb->last_error ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- DB error text; caught inside the ledger and logged / returned as WP_Error, never echoed as HTML.
+		}
 		return $this->db_get_revision( $id );
 	}
 
@@ -854,7 +1195,7 @@ class Ledger {
 	 */
 	protected function db_update_meta( int $id, array $meta ): ?string {
 		global $wpdb;
-		$wpdb->query(
+		$ok = $wpdb->query(
 			$wpdb->prepare(
 				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- table name is $wpdb->prefix + literal.
 				"UPDATE {$this->table} SET meta = %s, revision = GREATEST(revision + 1, CAST(%s AS UNSIGNED)) WHERE id = %d",
@@ -863,6 +1204,9 @@ class Ledger {
 				$id
 			)
 		);
+		if ( false === $ok ) {
+			throw new \RuntimeException( (string) $wpdb->last_error ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- DB error text; caught inside the ledger and logged / returned as WP_Error, never echoed as HTML.
+		}
 		return $this->db_get_revision( $id );
 	}
 
@@ -927,6 +1271,119 @@ class Ledger {
 	}
 
 	/**
+	 * Open credit-holding rows of an account in FIFO order.
+	 *
+	 * @param int    $user_id WordPress user id.
+	 * @param string $now     UTC MySQL datetime.
+	 * @param bool   $lock    SELECT … FOR UPDATE.
+	 * @return object[]
+	 */
+	protected function db_open_rows_for_user( int $user_id, string $now, bool $lock ): array {
+		global $wpdb;
+		$suffix = $lock ? ' FOR UPDATE' : '';
+		$rows   = $wpdb->get_results(
+			$wpdb->prepare(
+				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- table name is $wpdb->prefix + literal; suffix is a literal.
+				"SELECT * FROM {$this->table}
+				WHERE user_id = %d AND remaining IS NOT NULL AND remaining > 0
+				AND (expires_at IS NULL OR expires_at > %s)
+				ORDER BY (expires_at IS NULL) ASC, expires_at ASC, created_at ASC, id ASC{$suffix}",
+				$user_id,
+				$now
+			)
+		);
+		return is_array( $rows ) ? $rows : array();
+	}
+
+	/**
+	 * Sum of an account's open credit.
+	 *
+	 * @param int    $user_id WordPress user id.
+	 * @param string $now     UTC MySQL datetime.
+	 * @return float
+	 */
+	protected function db_sum_open_for_user( int $user_id, string $now ): float {
+		global $wpdb;
+		$sum = $wpdb->get_var(
+			$wpdb->prepare(
+				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- table name is $wpdb->prefix + literal.
+				"SELECT COALESCE(SUM(remaining), 0) FROM {$this->table}
+				WHERE user_id = %d AND remaining IS NOT NULL AND remaining > 0
+				AND (expires_at IS NULL OR expires_at > %s)",
+				$user_id,
+				$now
+			)
+		);
+		return (float) $sum;
+	}
+
+	/**
+	 * Latest rows of an account.
+	 *
+	 * @param int $user_id WordPress user id.
+	 * @param int $limit   Max rows.
+	 * @return object[]
+	 */
+	protected function db_rows_for_user( int $user_id, int $limit ): array {
+		global $wpdb;
+		$rows = $wpdb->get_results(
+			$wpdb->prepare(
+				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- table name is $wpdb->prefix + literal.
+				"SELECT * FROM {$this->table} WHERE user_id = %d ORDER BY id DESC LIMIT %d",
+				$user_id,
+				max( 1, $limit )
+			)
+		);
+		return is_array( $rows ) ? $rows : array();
+	}
+
+	/**
+	 * An account's rows whose customer_key is not the given key.
+	 *
+	 * @param int    $user_id WordPress user id.
+	 * @param string $key     Customer key.
+	 * @param bool   $lock    SELECT … FOR UPDATE.
+	 * @return object[]
+	 */
+	protected function db_user_rows_not_keyed( int $user_id, string $key, bool $lock ): array {
+		global $wpdb;
+		$suffix = $lock ? ' FOR UPDATE' : '';
+		$rows   = $wpdb->get_results(
+			$wpdb->prepare(
+				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- table name is $wpdb->prefix + literal; suffix is a literal.
+				"SELECT * FROM {$this->table} WHERE user_id = %d AND customer_key <> %s ORDER BY id ASC{$suffix}",
+				$user_id,
+				$key
+			)
+		);
+		return is_array( $rows ) ? $rows : array();
+	}
+
+	/**
+	 * Set a row's customer_key and bump its revision.
+	 *
+	 * @param int    $id  Row id.
+	 * @param string $key Customer key.
+	 * @return string|null The row's revision after the write.
+	 */
+	protected function db_update_customer_key( int $id, string $key ): ?string {
+		global $wpdb;
+		$ok = $wpdb->query(
+			$wpdb->prepare(
+				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- table name is $wpdb->prefix + literal.
+				"UPDATE {$this->table} SET customer_key = %s, revision = GREATEST(revision + 1, CAST(%s AS UNSIGNED)) WHERE id = %d",
+				$key,
+				$this->now_revision(),
+				$id
+			)
+		);
+		if ( false === $ok ) {
+			throw new \RuntimeException( (string) $wpdb->last_error ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- DB error text; caught inside the ledger and logged / returned as WP_Error, never echoed as HTML.
+		}
+		return $this->db_get_revision( $id );
+	}
+
+	/**
 	 * Credit-holding rows whose expiry has passed but still hold credit.
 	 *
 	 * @param string $now UTC MySQL datetime.
@@ -939,8 +1396,9 @@ class Ledger {
 				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- table name is $wpdb->prefix + literal.
 				"SELECT * FROM {$this->table}
 				WHERE remaining IS NOT NULL AND remaining > 0 AND expires_at IS NOT NULL AND expires_at <= %s
-				ORDER BY expires_at ASC, id ASC LIMIT 500",
-				$now
+				ORDER BY expires_at ASC, id ASC LIMIT %d",
+				$now,
+				self::EXPIRE_BATCH
 			)
 		);
 		return is_array( $rows ) ? $rows : array();

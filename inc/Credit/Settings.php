@@ -34,6 +34,13 @@ class Settings {
 	const ENABLED_AT_OPTION = 'storedash_credit_enabled_at';
 
 	/**
+	 * Claim-past-orders look-back window: default and bounds (days).
+	 */
+	const CLAIM_DAYS_DEFAULT = 365;
+	const CLAIM_DAYS_MIN     = 1;
+	const CLAIM_DAYS_MAX     = 3650;
+
+	/**
 	 * Default settings (contract A).
 	 *
 	 * @return array
@@ -56,6 +63,8 @@ class Settings {
 			'exclude_category_ids'     => array(),
 			'exclude_tag_ids'          => array(),
 			'exclude_brand_ids'        => array(),
+			'claim_past_orders'        => false,
+			'claim_past_orders_days'   => self::CLAIM_DAYS_DEFAULT,
 		);
 	}
 
@@ -72,7 +81,7 @@ class Settings {
 		$defaults = self::defaults();
 		$out      = $defaults;
 
-		foreach ( array( 'enabled', 'earn_on_sale_items', 'earn_on_credit_paid_part', 'spend_on_sale_items', 'spend_covers_shipping', 'refund_credit_as_credit' ) as $flag ) {
+		foreach ( array( 'enabled', 'earn_on_sale_items', 'earn_on_credit_paid_part', 'spend_on_sale_items', 'spend_covers_shipping', 'refund_credit_as_credit', 'claim_past_orders' ) as $flag ) {
 			if ( array_key_exists( $flag, $raw ) ) {
 				$out[ $flag ] = self::to_bool( $raw[ $flag ] );
 			}
@@ -103,6 +112,11 @@ class Settings {
 		if ( array_key_exists( 'expiry_days', $raw ) ) {
 			$days               = ( null === $raw['expiry_days'] || '' === $raw['expiry_days'] ) ? null : (int) $raw['expiry_days'];
 			$out['expiry_days'] = ( null === $days || $days <= 0 ) ? null : $days;
+		}
+
+		// Absent (older Storedash) or blank = default; out of range is clamped.
+		if ( isset( $raw['claim_past_orders_days'] ) && is_numeric( $raw['claim_past_orders_days'] ) ) {
+			$out['claim_past_orders_days'] = max( self::CLAIM_DAYS_MIN, min( self::CLAIM_DAYS_MAX, (int) $raw['claim_past_orders_days'] ) );
 		}
 
 		foreach ( array( 'exclude_product_ids', 'exclude_category_ids', 'exclude_tag_ids', 'exclude_brand_ids' ) as $list ) {

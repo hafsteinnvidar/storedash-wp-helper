@@ -94,13 +94,6 @@ class Payment_Fee_Pass {
 	protected $order_fee_totals = array();
 
 	/**
-	 * Fee id => amount actually applied (positive) in the last pass.
-	 *
-	 * @var array
-	 */
-	protected $applied = array();
-
-	/**
 	 * Shared instance (registers its hooks once).
 	 *
 	 * @return Payment_Fee_Pass
@@ -137,10 +130,9 @@ class Payment_Fee_Pass {
 	 * @param object $cart WC_Cart (exposes cart contents / shipping getters).
 	 */
 	public function begin( $cart ): void {
-		$this->cart    = $cart;
-		$this->claims  = array();
-		$this->fees    = 0.0;
-		$this->applied = array();
+		$this->cart   = $cart;
+		$this->claims = array();
+		$this->fees   = 0.0;
 	}
 
 	/**
@@ -212,10 +204,9 @@ class Payment_Fee_Pass {
 
 		$applied = max( 0.0, min( max( 0.0, $payable ), (float) call_user_func( $this->claims[ $fee_id ], max( 0.0, $payable ) ) ) );
 
-		$fee->total               = wc_add_number_precision( -$applied );
-		$fee->object->amount      = -$applied;
-		$this->fees              -= $applied;
-		$this->applied[ $fee_id ] = $applied;
+		$fee->total          = wc_add_number_precision( -$applied );
+		$fee->object->amount = -$applied;
+		$this->fees         -= $applied;
 
 		return array();
 	}
@@ -415,14 +406,5 @@ class Payment_Fee_Pass {
 			'fees'  => $out,
 			'total' => max( 0.0, round( $payable + array_sum( $out ), $decimals ) ),
 		);
-	}
-
-	/**
-	 * Amounts applied in the last pass (fee id => positive amount).
-	 *
-	 * @return array
-	 */
-	public function applied(): array {
-		return $this->applied;
 	}
 }

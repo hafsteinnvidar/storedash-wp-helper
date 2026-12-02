@@ -52,6 +52,12 @@ class Spend_Handler {
 	const META_RELEASED = '_storedash_credit_released';
 
 	/**
+	 * Credit already given back for returned items on a fully credit-paid
+	 * order (sum of `release_refund:{refund_id}` rows).
+	 */
+	const META_RELEASED_PARTIAL = '_storedash_credit_released_partial';
+
+	/**
 	 * Ledger.
 	 *
 	 * @var Ledger
@@ -91,17 +97,42 @@ class Spend_Handler {
 	}
 
 	/**
+	 * Hooks: [ action|filter, hook, callback, priority, accepted args ].
+	 *
+	 * The shopper's "use my credit" choice lives until the cart is emptied
+	 * (`woocommerce_cart_emptied`: thank-you page / wc_clear_cart_after_payment,
+	 * zero-total orders, cheque/bacs/cod, Store API DELETE /cart/items) — NOT
+	 * until the order is placed: the order-processed hooks fire before payment,
+	 * so clearing there made the retry after a declined card skip the credit
+	 * (audit 2026-12-02 MF-1).
+	 *
+	 * @return array[]
+	 */
+	public function hooks(): array {
+		return array(
+			array( 'action', 'woocommerce_cart_calculate_fees', array( $this, 'apply_fee' ), 20, 1 ),
+			array( 'filter', 'woocommerce_cart_needs_payment', array( $this, 'cart_needs_payment' ), 20, 2 ),
+			array( 'action', 'woocommerce_checkout_create_order_fee_item', array( $this, 'mark_fee_item' ), 10, 4 ),
+			array( 'action', 'woocommerce_checkout_order_processed', array( $this, 'on_classic_order_processed' ), 10, 3 ),
+			array( 'action', 'woocommerce_store_api_checkout_order_processed', array( $this, 'on_store_api_order_processed' ), 10, 1 ),
+			array( 'action', 'woocommerce_order_status_changed', array( $this, 'on_status_changed' ), 10, 4 ),
+			array( 'action', 'storedash_credit_fee_adjusted', array( $this, 'on_fees_adjusted' ), 10, 1 ),
+			array( 'action', 'woocommerce_cart_emptied', array( Credit_Request::class, 'clear' ), 10, 0 ),
+		);
+	}
+
+	/**
 	 * Register hooks.
 	 */
 	public function register_hooks(): void {
 		Payment_Fee_Pass::instance();
-		add_action( 'woocommerce_cart_calculate_fees', array( $this, 'apply_fee' ), 20, 1 );
-		add_filter( 'woocommerce_cart_needs_payment', array( $this, 'cart_needs_payment' ), 20, 2 );
-		add_action( 'woocommerce_checkout_create_order_fee_item', array( $this, 'mark_fee_item' ), 10, 4 );
-		add_action( 'woocommerce_checkout_order_processed', array( $this, 'on_classic_order_processed' ), 10, 3 );
-		add_action( 'woocommerce_store_api_checkout_order_processed', array( $this, 'on_store_api_order_processed' ), 10, 1 );
-		add_action( 'woocommerce_order_status_changed', array( $this, 'on_status_changed' ), 10, 4 );
-		add_action( 'storedash_credit_fee_adjusted', array( $this, 'on_fees_adjusted' ), 10, 1 );
+		foreach ( $this->hooks() as $hook ) {
+			if ( 'filter' === $hook[0] ) {
+				add_filter( $hook[1], $hook[2], $hook[3], $hook[4] );
+			} else {
+				add_action( $hook[1], $hook[2], $hook[3], $hook[4] );
+			}
+		}
 	}
 
 	/**
@@ -195,16 +226,18 @@ class Spend_Handler {
 			return $state;
 		}
 
-		$customer_key = Customer_Resolver::current_key();
-		if ( '' === $customer_key ) {
+		// The account's own rows only (by user id, never by email).
+		$user_id = Customer_Resolver::current_user_id();
+		if ( $user_id <= 0 ) {
 			return $state;
 		}
 
-		$state['balance'] = $this->ledger->balance( $customer_key );
+		$summary          = $this->ledger->open_summary_for_user( $user_id ); // One read (CI-24).
+		$state['balance'] = $summary['balance'];
 		if ( $state['balance'] <= 0 ) {
 			return $state;
 		}
-		$state['expiring_next'] = $this->ledger->expiring_next( $customer_key );
+		$state['expiring_next'] = $summary['expiring_next'];
 
 		$eligible = 0.0;
 		$subtotal = 0.0;
@@ -353,18 +386,29 @@ class Spend_Handler {
 	/**
 	 * Re-validate and consume credit for an order's fee line.
 	 *
-	 * @param \WC_Order $order     Order.
-	 * @param string    $idem_key  Idempotency key.
-	 * @param bool      $store_api Throw a Store API RouteException (400) instead of a plain Exception.
+	 * @param \WC_Order $order                Order.
+	 * @param string    $idem_key             Idempotency key.
+	 * @param bool      $store_api            Throw a Store API RouteException (400) instead of a plain Exception.
+	 * @param bool      $net_of_refund_credit Reopen after cancel/fail: spend only the fee minus
+	 *                                        what refunds / item returns already gave back (CI-12).
 	 * @throws \Exception When the balance no longer covers the fee.
 	 */
-	protected function reserve( \WC_Order $order, string $idem_key, bool $store_api = false ): void {
-		$amount = self::fee_amount_on_order( $order );
-		if ( $amount <= 0 ) {
+	protected function reserve( \WC_Order $order, string $idem_key, bool $store_api = false, bool $net_of_refund_credit = false ): void {
+		$fee = self::fee_amount_on_order( $order );
+		if ( $fee <= 0 ) {
 			return;
 		}
 		if ( '' !== (string) $order->get_meta( self::META_SPEND_ID, true ) && '1' !== (string) $order->get_meta( self::META_RELEASED, true ) ) {
 			return; // Already reserved.
+		}
+		$amount = $fee;
+		if ( $net_of_refund_credit ) {
+			$amount = round( $fee - $this->given_back_total( $order ), 4 );
+			if ( $amount <= Money::EPSILON ) {
+				$order->add_order_note( __( 'Order reopened: its rewards credit was already returned to the customer via refund, so no credit is taken again.', 'storedash' ) );
+				$order->save();
+				return;
+			}
 		}
 		if ( '' !== (string) $order->get_meta( self::META_SPEND_ID, true ) ) {
 			// Released earlier: never replay a used key (consume() would return the
@@ -372,20 +416,20 @@ class Spend_Handler {
 			$idem_key = 'spend:' . $order->get_id() . ':' . ( $this->spend_attempts( $order ) + 1 );
 		}
 
-		// Account email for registered customers (never the typed billing email).
-		$customer_key = $order->get_customer_id() > 0
-			? Customer_Resolver::key_for_user( (int) $order->get_customer_id() )
-			: '';
+		// The order's account spends its own rows (by user id); the account
+		// email only labels the spend row. Guest orders have nothing to spend.
+		$user_id      = (int) $order->get_customer_id();
+		$customer_key = $user_id > 0 ? Customer_Resolver::key_for_user( $user_id ) : '';
 
 		$result = '' === $customer_key
 			? new \WP_Error( 'storedash_credit_insufficient', 'Insufficient rewards credit' )
-			: $this->ledger->consume(
+			: $this->ledger->consume_for_user(
+				$user_id,
 				$customer_key,
 				$amount,
 				array(
 					'idem_key' => $idem_key,
 					'type'     => Ledger::TYPE_SPEND,
-					'user_id'  => $order->get_customer_id() ? (int) $order->get_customer_id() : null,
 					'order_id' => $order->get_id(),
 				)
 			);
@@ -406,7 +450,7 @@ class Spend_Handler {
 
 		$row      = $result['row'];
 		$decimals = wc_get_price_decimals();
-		$order->update_meta_data( self::META_APPLIED, wc_format_decimal( $amount, $decimals ) );
+		$order->update_meta_data( self::META_APPLIED, wc_format_decimal( $fee, $decimals ) );
 		$order->update_meta_data( self::META_SPEND_ID, (int) $row->id );
 		$order->update_meta_data( self::META_RELEASED, '0' );
 		if ( ! empty( $result['created'] ) ) {
@@ -420,7 +464,7 @@ class Spend_Handler {
 		}
 		$order->save();
 
-		Credit_Request::clear();
+		// No Credit_Request::clear() here: payment has not happened yet (MF-1).
 
 		if ( ! empty( $result['created'] ) ) {
 			Credit_Webhook::send( 'spent', $row, $result['affected'] );
@@ -451,12 +495,18 @@ class Spend_Handler {
 			return;
 		}
 
-		// A fully credit-paid order (total 0) can only be refunded for 0, so
-		// Refund_Handler never runs: the Refunded status returns the credit.
-		// Positive totals are left to Refund_Handler::refund_as_credit.
+		// A fully credit-paid order (total 0) can only be refunded for 0, so the
+		// money side of Refund_Handler never runs. WooCommerce marks ANY 0-amount
+		// refund of such an order as a full refund — also one returning 1 of 3
+		// items — and sets Refunded before `woocommerce_order_refunded`. So:
+		// refunds with returned items are released per refund by
+		// Refund_Handler (item share, release_share()); only a Refunded status
+		// with no item refunds (manual whole-order flip) releases what is still
+		// held here (audit 2026-12-02 MF-7). Positive totals are left to
+		// Refund_Handler::refund_as_credit.
 		if ( 'refunded' === $to && (float) $order->get_total() <= 0 ) {
 			$settings = Settings::get();
-			if ( ! empty( $settings['refund_credit_as_credit'] ) ) {
+			if ( ! empty( $settings['refund_credit_as_credit'] ) && ! self::has_item_refunds( $order ) ) {
 				$this->release( $order );
 			}
 			return;
@@ -467,7 +517,7 @@ class Spend_Handler {
 			&& '1' === (string) $order->get_meta( self::META_RELEASED, true ) ) {
 			$attempt = $this->spend_attempts( $order ) + 1;
 			try {
-				$this->reserve( $order, 'spend:' . $order->get_id() . ':' . $attempt );
+				$this->reserve( $order, 'spend:' . $order->get_id() . ':' . $attempt, false, true );
 			} catch ( \Exception $e ) {
 				// Re-reserve after a payment retry cannot block the transition; the
 				// order note + log tell the merchant to sort it out by hand.
@@ -495,6 +545,9 @@ class Spend_Handler {
 		}
 		if ( $this->ledger->refunded_as_credit_total( $order->get_id() ) > Money::EPSILON ) {
 			return; // Refund credit is tied to the old spend; a re-spend would double-count it.
+		}
+		if ( (float) $order->get_meta( self::META_RELEASED_PARTIAL, true ) > Money::EPSILON ) {
+			return; // Items already returned against the old spend (MF-7): same reason.
 		}
 
 		$this->is_resyncing = true;
@@ -563,6 +616,111 @@ class Spend_Handler {
 		if ( ! empty( $result['created'] ) ) {
 			Credit_Webhook::send( 'released', $result['row'], $result['affected'] );
 		}
+	}
+
+	/**
+	 * Give back part of an order's held credit for returned items (fully
+	 * credit-paid order, 0-amount refund with line items). Restores at most
+	 * what the spend took and has not been given back yet; the spend counts
+	 * as released once all of it is back.
+	 *
+	 * @param \WC_Order $order    Order.
+	 * @param float     $amount   Credit to give back (applied × returned item share).
+	 * @param string    $idem_key Idempotency key (`release_refund:{refund_id}`).
+	 * @return array|null Ledger result, or null when nothing was released.
+	 */
+	public function release_share( \WC_Order $order, float $amount, string $idem_key ) {
+		if ( '' === (string) $order->get_meta( self::META_SPEND_ID, true ) || '1' === (string) $order->get_meta( self::META_RELEASED, true ) ) {
+			return null;
+		}
+		$amount = round( $amount, 4 );
+		if ( $amount <= Money::EPSILON ) {
+			return null;
+		}
+
+		$result = $this->ledger->release_order(
+			$order->get_id(),
+			$idem_key,
+			array( 'user_id' => $order->get_customer_id() ? (int) $order->get_customer_id() : null ),
+			$amount,
+			true
+		);
+		if ( null === $result ) {
+			return null;
+		}
+		if ( is_wp_error( $result ) ) {
+			\StoreDash_Helpers::log_message( 'Rewards credit item-return release failed: ' . $result->get_error_message(), 'error', array( 'order_id' => $order->get_id() ) );
+			return null;
+		}
+		if ( empty( $result['created'] ) ) {
+			return $result; // Replay of the same refund: already applied.
+		}
+
+		$row      = $result['row'];
+		$row_meta = json_decode( (string) $row->meta, true );
+		$decimals = wc_get_price_decimals();
+		$order->update_meta_data(
+			self::META_RELEASED_PARTIAL,
+			wc_format_decimal( (float) $order->get_meta( self::META_RELEASED_PARTIAL, true ) + (float) $row->amount, $decimals )
+		);
+		if ( is_array( $row_meta ) && ! empty( $row_meta['final'] ) ) {
+			$order->update_meta_data( self::META_RELEASED, '1' );
+		}
+		$order->add_order_note(
+			sprintf(
+				/* translators: %s: credit amount */
+				__( 'Released %s rewards credit back to the customer for returned items.', 'storedash' ),
+				wp_strip_all_tags( wc_price( (float) $row->amount, array( 'currency' => $order->get_currency() ) ) )
+			)
+		);
+		$order->save();
+
+		Credit_Webhook::send( 'released', $row, $result['affected'] );
+		return $result;
+	}
+
+	/**
+	 * Credit the order's refunds already gave back against its spend: refund
+	 * credit (`refund_credit:*`) plus item returns on a fully credit-paid order
+	 * (`release_refund:*`, the requested share = the row's meta `cap`).
+	 *
+	 * @param \WC_Order $order Order.
+	 * @return float
+	 */
+	protected function given_back_total( \WC_Order $order ): float {
+		$total = $this->ledger->refunded_as_credit_total( $order->get_id() );
+		foreach ( (array) $order->get_refunds() as $refund ) {
+			if ( ! is_object( $refund ) ) {
+				continue;
+			}
+			$row = $this->ledger->find_by_idem( 'release_refund:' . $refund->get_id() );
+			if ( ! $row ) {
+				continue;
+			}
+			$meta   = json_decode( (string) $row->meta, true );
+			$total += is_array( $meta ) && isset( $meta['cap'] ) ? (float) $meta['cap'] : (float) $row->amount;
+		}
+		return round( $total, 4 );
+	}
+
+	/**
+	 * Whether any refund of the order returns line items (qty ≠ 0).
+	 *
+	 * @param \WC_Order $order Order.
+	 * @return bool
+	 */
+	public static function has_item_refunds( \WC_Order $order ): bool {
+		foreach ( (array) $order->get_refunds() as $refund ) {
+			if ( ! is_object( $refund ) ) {
+				continue;
+			}
+			foreach ( (array) $refund->get_items( 'line_item' ) as $item ) {
+				if ( abs( (float) $item->get_quantity() ) > 0 ) {
+					return true;
+				}
+			}
+		}
+		return false;
 	}
 
 	/**
