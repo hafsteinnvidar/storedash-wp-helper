@@ -202,7 +202,7 @@ class Earn_And_Fee_MathTest extends TestCase {
 		$this->assertSame(
 			array(
 				'id'             => 42,
-				'store_id'       => '1043',
+				'store_id'       => '999999',
 				'customer_email' => 'a@b.is',
 				'user_id'        => 17,
 				'type'           => 'earn',
@@ -216,7 +216,7 @@ class Earn_And_Fee_MathTest extends TestCase {
 				'expires_at'     => '2027-09-11T00:00:00Z',
 				'created_at'     => '2026-09-11T16:00:00Z',
 			),
-			Money::format_row( $row, '1043', 0 )
+			Money::format_row( $row, '999999', 0 )
 		);
 
 		$spend = clone $row;
@@ -224,7 +224,7 @@ class Earn_And_Fee_MathTest extends TestCase {
 		$spend->amount    = '-300.0000';
 		$spend->remaining = null;
 		$spend->user_id   = null;
-		$out              = Money::format_row( $spend, '1043', 0 );
+		$out              = Money::format_row( $spend, '999999', 0 );
 		$this->assertSame( '-300.00', $out['amount'] );
 		$this->assertNull( $out['remaining'] );
 		$this->assertNull( $out['user_id'] );

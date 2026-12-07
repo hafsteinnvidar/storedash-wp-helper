@@ -28,6 +28,8 @@ if ( ! defined( 'ABSPATH' ) ) {
  */
 class Cart_Discount_Orchestrator {
 
+	use Trait_Sale_Check;
+
 	/**
 	 * Resolver instance.
 	 *
@@ -90,7 +92,8 @@ class Cart_Discount_Orchestrator {
 	 * orchestrator) run in that request, when the marker is missing or stale.
 	 *
 	 * Only product objects that ARE a cart line's `data` are considered, so
-	 * catalog surfaces and wc/v3 (where these hooks are never registered) are
+	 * catalog surfaces and wc/v3 (where WooCommerce loads no cart — the hooks
+	 * themselves ARE registered there, see Discounts_Manager::init()) are
 	 * untouched. BOGO lines are not price-cut and do not count as on sale.
 	 *
 	 * @since 1.17.1
@@ -265,9 +268,11 @@ class Cart_Discount_Orchestrator {
 			return;
 		}
 
+		// Only a LIVE sale price is what WooCommerce would charge; a stored one
+		// from an ended or not-yet-started sale would undercharge the line.
 		$product = $cart_item['data'];
 		$regular = (float) $product->get_regular_price();
-		$sale    = (float) $product->get_sale_price();
+		$sale    = $this->active_sale_price( $product );
 		if ( $regular > 0 ) {
 			$product->set_price( ( $sale > 0 ) ? $sale : $regular );
 		}

@@ -196,6 +196,8 @@ class Sitemap_Generator {
 		add_action( 'edited_term', array( $this, 'on_term_change' ), 10, 3 );
 		add_action( 'delete_term', array( $this, 'on_term_change' ), 10, 3 );
 		add_action( Settings::RESET_ACTION, array( $this, 'bust_cache' ) );
+		// Robots / canonical meta written by /seo/bulk-meta or /seo/migrate (no save_post fires).
+		add_action( Meta_Writer::INDEXING_ACTION, array( $this, 'bust_cache' ) );
 
 		$this->register_rewrites();
 	}

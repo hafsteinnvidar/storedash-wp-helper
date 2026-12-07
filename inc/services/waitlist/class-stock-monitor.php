@@ -109,7 +109,6 @@ class Stock_Monitor {
 		if ( isset( self::$processing[ $own_id ] ) ) {
 			return;
 		}
-		self::$processing[ $own_id ] = true;
 
 		// Determine the parent/variation split.
 		list( $product_id, $variation_id ) = $this->resolve_parent_variation( $product, $own_id );
@@ -140,7 +139,13 @@ class Stock_Monitor {
 
 		// Check if product came back in stock
 		if ( $old_status === 'outofstock' && $new_status === 'instock' ) {
+			// Claim the product only when a restock is actually sent. Claiming it on
+			// every set_stock event swallowed wp-admin bulk-edit restocks: bulk edit
+			// fires set_stock BEFORE save() (nothing cached yet, status not flipped),
+			// and the set_stock_status hook that follows was then deduped away.
+			self::$processing[ $own_id ] = true;
 			$this->trigger_stock_available( $product, $product_id, $variation_id );
+			$this->trigger_parent_managed_variations( $product, $product_id );
 		}
 	}
 
@@ -191,6 +196,69 @@ class Stock_Monitor {
 		}
 
 		$this->trigger_stock_available( $product, $parent_id, $variation_id );
+		$this->trigger_parent_managed_variations( $product, $parent_id );
+	}
+
+	/**
+	 * Notify the waitlists of variations that follow a restocked parent's stock.
+	 *
+	 * A variable product with "Manage stock" on at product level fires the stock
+	 * hooks for the PARENT only. WooCommerce then copies the new status to the
+	 * variations that inherit it with a plain meta update (no hook), so their
+	 * own waitlist rows ( product, variation ) would never be sent.
+	 *
+	 * Only variations that have rows in the local table are looked at, and each
+	 * is claimed in self::$processing so its own stock hooks, should they fire
+	 * later in this request, do not send it a second time. The variation's
+	 * stock status is not checked: its meta is not synced yet when the parent's
+	 * hook fires.
+	 *
+	 * @param object $product    The restocked product object.
+	 * @param int    $product_id The restocked product's ID.
+	 */
+	private function trigger_parent_managed_variations( $product, $product_id ) {
+		if ( ! $product->is_type( 'variable' ) || true !== $product->get_manage_stock() ) {
+			return;
+		}
+
+		global $wpdb;
+		$table_name = $wpdb->prefix . 'storedash_product_waitlist';
+
+		// Same rows trigger_stock_available() acts on: pending, or notified in the last 90 days.
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared,WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- table name is $wpdb->prefix + constant; values bound via prepared placeholders; custom table has no core API.
+		$variation_ids = $wpdb->get_col(
+			$wpdb->prepare(
+				"SELECT DISTINCT variation_id FROM $table_name
+				WHERE product_id = %d
+				AND variation_id <> 0
+				AND ( status = 'pending'
+					OR ( status = 'notified' AND notified_at >= DATE_SUB( %s, INTERVAL 90 DAY ) ) )",
+				$product_id,
+				current_time( 'mysql' )
+			)
+		);
+
+		if ( empty( $variation_ids ) || ! is_array( $variation_ids ) ) {
+			return;
+		}
+
+		foreach ( $variation_ids as $variation_id ) {
+			$variation_id = (int) $variation_id;
+			if ( $variation_id <= 0 || isset( self::$processing[ $variation_id ] ) ) {
+				continue;
+			}
+
+			$variation = wc_get_product( $variation_id );
+			if ( ! $variation || ! is_object( $variation ) || ! $variation->is_type( 'variation' ) ) {
+				continue;
+			}
+			if ( (int) $variation->get_parent_id() !== (int) $product_id || 'parent' !== $variation->get_manage_stock() ) {
+				continue;
+			}
+
+			self::$processing[ $variation_id ] = true;
+			$this->trigger_stock_available( $variation, (int) $product_id, $variation_id );
+		}
 	}
 
 	/**

@@ -9,9 +9,10 @@
  *      companions in one server-side request, validating everything against
  *      the product's own bundle meta.
  *   2. The cart-price machinery that makes the bundle discount real:
- *      `woocommerce_before_calculate_totals` reprices companion lines,
- *      session-restore keeps the FBT cart-item meta alive, and removing the
- *      main product removes its companions.
+ *      `woocommerce_before_calculate_totals` reprices companion lines, a
+ *      session-load safety net keeps the FBT cart-item meta on the line
+ *      (WooCommerce itself already restores it), and removing the main
+ *      product removes its companions.
  *
  * The discount contract is inherited from WP Clever via the legacy
  * storedash-wp plugin: each companion cart line carries
@@ -57,6 +58,12 @@ class FBT_Cart {
 	 * holds more than a handful; this only bounds a hand-crafted request.
 	 */
 	const MAX_ITEMS = 20;
+
+	/**
+	 * Hard cap on variation attributes accepted for a variable main product.
+	 * Like MAX_ITEMS, this only bounds a hand-crafted request.
+	 */
+	const MAX_ATTRIBUTES = 50;
 
 	/**
 	 * Store API add-item param a headless storefront sends on a companion
@@ -258,11 +265,16 @@ class FBT_Cart {
 	 * AJAX: add main product + selected companions.
 	 *
 	 * POST params:
-	 *   nonce      — `storedash_fbt_add_bundle` nonce (from FBT_Placement).
-	 *   product_id — main product id.
-	 *   items      — JSON array of { id, qty }, ids validated against the
-	 *                product's own bundle meta. An empty selection is valid:
-	 *                the button then behaves as a plain add-to-cart.
+	 *   nonce        — `storedash_fbt_add_bundle` nonce (from FBT_Placement).
+	 *   product_id   — main product id (the parent id for a variable product).
+	 *   variation_id — variable main product only: the variation the shopper
+	 *                  chose in the product's own form. Required for those,
+	 *                  ignored for every other product type.
+	 *   variation    — variable main product only: JSON object of the form's
+	 *                  `attribute_*` fields.
+	 *   items        — JSON array of { id, qty }, ids validated against the
+	 *                  product's own bundle meta. An empty selection is valid:
+	 *                  the button then behaves as a plain add-to-cart.
 	 *
 	 * The discount is read SERVER-SIDE from the product meta — a client cannot
 	 * submit its own percentage.
@@ -291,6 +303,27 @@ class FBT_Cart {
 			wp_send_json_error( array( 'message' => __( 'This product cannot be purchased.', 'storedash' ) ), 400 );
 		}
 
+		// A variable product only goes to the cart as one of its variations
+		// (WooCommerce refuses the bare parent). The posted variation id is
+		// checked here, not trusted: WC_Cart::add_to_cart() does not verify
+		// that a variation belongs to the product id it is given.
+		$variation_id = 0;
+		$variation    = array();
+
+		if ( $product->is_type( array( 'variable', 'variable-subscription' ) ) ) {
+			$variation_id = isset( $_POST['variation_id'] ) ? absint( wp_unslash( $_POST['variation_id'] ) ) : 0;
+			if ( ! $variation_id ) {
+				wp_send_json_error( array( 'message' => __( 'Please choose product options before adding to cart.', 'storedash' ) ), 400 );
+			}
+
+			$chosen = wc_get_product( $variation_id );
+			if ( ! $chosen instanceof \WC_Product_Variation || (int) $chosen->get_parent_id() !== $product_id || ! $chosen->is_purchasable() ) {
+				wp_send_json_error( array( 'message' => __( 'This product cannot be purchased.', 'storedash' ) ), 400 );
+			}
+
+			$variation = self::posted_variation_attributes();
+		}
+
 		$items = json_decode( $raw_items, true );
 		if ( ! is_array( $items ) ) {
 			$items = array();
@@ -305,7 +338,19 @@ class FBT_Cart {
 		$price_item = $discount > 0 ? (string) ( 100 - $discount ) : '100';
 		$allowed    = FBT_Data::allowed_companion_ids( $product_id );
 
-		$main_key = WC()->cart->add_to_cart( $product_id, 1 );
+		// WooCommerce's own add-to-cart handlers ask the store's validation
+		// rules first; a refused main product fails like any other add
+		// failure below, and nothing is added.
+		if ( ! self::passes_cart_validation( $product_id, 1, $variation_id, $variation ) ) {
+			wc_clear_notices();
+			wp_send_json_error( array( 'message' => __( 'Could not add to cart. Please try again.', 'storedash' ) ), 400 );
+		}
+
+		// Bundle meta, discount and companion links all stay keyed on the
+		// parent `$product_id`; only the cart line carries the variation.
+		$main_key = $variation_id
+			? WC()->cart->add_to_cart( $product_id, 1, $variation_id, $variation )
+			: WC()->cart->add_to_cart( $product_id, 1 );
 		if ( ! $main_key ) {
 			// WooCommerce queued the reason (out of stock, purchase limit…) as
 			// a notice; surface a generic message and drop the notices so they
@@ -331,6 +376,18 @@ class FBT_Cart {
 				continue;
 			}
 
+			// A stored variation is validated the way WooCommerce validates
+			// one: parent product id, then the variation and its attributes.
+			$item_product = wc_get_product( $id );
+			$item_passed  = $item_product instanceof \WC_Product_Variation
+				? self::passes_cart_validation( (int) $item_product->get_parent_id(), $qty, $id, (array) $item_product->get_variation_attributes() )
+				: self::passes_cart_validation( $id, $qty );
+
+			if ( ! $item_passed ) {
+				$failed[] = $id;
+				continue;
+			}
+
 			$key = WC()->cart->add_to_cart(
 				$id,
 				$qty,
@@ -351,7 +408,13 @@ class FBT_Cart {
 		}
 
 		if ( ! empty( $companion_keys ) ) {
-			WC()->cart->cart_contents[ $main_key ]['storedash_fbt_keys'] = $companion_keys;
+			// Add to the links the main line already has — never replace them.
+			// A second click with other companions ticked would otherwise
+			// unlink the first click's companions, which would then stay in
+			// the cart at the bundle price after the main product is removed.
+			$linked_keys = (array) ( WC()->cart->cart_contents[ $main_key ]['storedash_fbt_keys'] ?? array() );
+
+			WC()->cart->cart_contents[ $main_key ]['storedash_fbt_keys'] = array_values( array_unique( array_merge( $linked_keys, $companion_keys ) ) );
 		}
 
 		wc_clear_notices();
@@ -367,6 +430,71 @@ class FBT_Cart {
 				'cart_hash'      => WC()->cart->get_cart_hash(),
 			)
 		);
+	}
+
+	/**
+	 * Whether the store's add-to-cart validation lets a product into the cart.
+	 *
+	 * WC_Cart::add_to_cart() does not run `woocommerce_add_to_cart_validation`;
+	 * WooCommerce's own handlers (product form, AJAX button, Store API) apply
+	 * it before they add. Stores hang rules on it — minimum / maximum
+	 * quantities, purchase restrictions, WooCommerce's own
+	 * password-protected-product check — so the bundle button asks it too,
+	 * with the arguments WooCommerce's handlers pass: three for a plain
+	 * product, five (`$variation_id`, `$variations`) for a variation.
+	 *
+	 * A rule that refuses usually queues a shopper notice; callers clear
+	 * notices, as they do for every other add failure.
+	 *
+	 * @param int                  $product_id   Product id (the parent id for a variation).
+	 * @param int                  $quantity     Quantity being added.
+	 * @param int                  $variation_id Variation id, 0 for a plain product.
+	 * @param array<string,string> $variation    Variation attributes.
+	 * @return bool
+	 */
+	private static function passes_cart_validation( int $product_id, int $quantity, int $variation_id = 0, array $variation = array() ): bool {
+		if ( $variation_id ) {
+			// phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- consuming the WooCommerce core woocommerce_add_to_cart_validation filter, not defining a hook.
+			return (bool) apply_filters( 'woocommerce_add_to_cart_validation', true, $product_id, $quantity, $variation_id, $variation );
+		}
+
+		// phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- consuming the WooCommerce core woocommerce_add_to_cart_validation filter, not defining a hook.
+		return (bool) apply_filters( 'woocommerce_add_to_cart_validation', true, $product_id, $quantity );
+	}
+
+	/**
+	 * The `attribute_*` fields posted for a variable main product.
+	 *
+	 * Mirrors WooCommerce's own variable add-to-cart handler: `attribute_*`
+	 * keys only, values handed on unslashed. WC_Cart::add_to_cart() checks
+	 * each value against the variation and keeps only the valid ones.
+	 * Deliberately no wc_clean() — as in WooCommerce, it would mangle
+	 * percent-encoded term slugs. Only called after the nonce check in
+	 * handle_add_bundle().
+	 *
+	 * @return array<string,string>
+	 */
+	private static function posted_variation_attributes(): array {
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- nonce verified by the caller; decoded JSON is filtered below.
+		$posted = isset( $_POST['variation'] ) ? json_decode( (string) wp_unslash( $_POST['variation'] ), true ) : null;
+		if ( ! is_array( $posted ) ) {
+			return array();
+		}
+
+		$attributes = array();
+		foreach ( $posted as $key => $value ) {
+			if ( ! is_string( $key ) || 0 !== strpos( $key, 'attribute_' ) || ! is_scalar( $value ) ) {
+				continue;
+			}
+
+			$attributes[ sanitize_title( $key ) ] = (string) $value;
+
+			if ( count( $attributes ) >= self::MAX_ATTRIBUTES ) {
+				break;
+			}
+		}
+
+		return $attributes;
 	}
 
 	/**
@@ -397,10 +525,15 @@ class FBT_Cart {
 	}
 
 	/**
-	 * Restore FBT cart-item meta when the cart is loaded from session.
+	 * Keep the FBT cart-item meta on a line loaded from the session.
 	 *
-	 * Without this the meta is lost on session restore and discounts silently
-	 * disappear from carts between visits.
+	 * WooCommerce already does this on its own: every cart-item key is stored
+	 * in the session, and the line handed to this filter is the stored values
+	 * with the product object merged in
+	 * (WC_Cart_Session::get_cart_from_session()). With WooCommerce alone this
+	 * callback therefore changes nothing. It is only a safety net: if another
+	 * plugin's filter ran earlier and dropped the FBT keys from the line, they
+	 * are copied back from the raw session values.
 	 *
 	 * @param array $cart_item    Cart item being restored.
 	 * @param array $session_data Raw session data for this item.

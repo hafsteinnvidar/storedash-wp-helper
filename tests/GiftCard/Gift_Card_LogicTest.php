@@ -276,12 +276,12 @@ class Gift_Card_LogicTest extends TestCase {
 	}
 
 	public function test_gift_card_serializer_matches_contract_and_hides_code_material() {
-		$out = Serializer::card( $this->card_row(), '1043', 0 );
+		$out = Serializer::card( $this->card_row(), '999999', 0 );
 		$this->assertSame(
 			array( 'id', 'store_id', 'code_last4', 'initial_amount', 'balance', 'currency', 'status', 'source', 'order_id', 'order_item_id', 'product_id', 'purchaser_email', 'recipient_email', 'recipient_name', 'sender_name', 'message', 'send_at', 'sent_at', 'note', 'created_at', 'updated_at' ),
 			array_keys( $out )
 		);
-		$this->assertSame( '1043', $out['store_id'] );
+		$this->assertSame( '999999', $out['store_id'] );
 		$this->assertSame( '10000.00', $out['initial_amount'] );
 		$this->assertSame( '2000.00', $out['balance'] );
 		$this->assertSame( 9911, $out['order_id'] );
@@ -324,14 +324,14 @@ class Gift_Card_LogicTest extends TestCase {
 	}
 
 	public function test_webhook_payload_carries_delivery_only_for_issued_and_send() {
-		$card     = Serializer::card( $this->card_row(), '1043', 0 );
+		$card     = Serializer::card( $this->card_row(), '999999', 0 );
 		$delivery = array(
 			'code'     => 'abcdefghjkmnk9qz',
 			'to_email' => 'c@d.is',
 			'reason'   => 'issued',
 		);
 
-		$issued = Gift_Card_Webhook::payload( 'issued', $card, null, $delivery, '1043', 'https://skinroom.is', '2026-10-05 16:00:00' );
+		$issued = Gift_Card_Webhook::payload( 'issued', $card, null, $delivery, '999999', 'https://shop.example', '2026-10-05 16:00:00' );
 		$this->assertSame( 'giftcard.issued', $issued['action'] );
 		$this->assertSame(
 			array(
@@ -343,17 +343,17 @@ class Gift_Card_LogicTest extends TestCase {
 		);
 		$this->assertSame( array( 'action', 'store_id', 'store_url', 'timestamp', 'card', 'row', 'delivery' ), array_keys( $issued ) );
 
-		$spent = Gift_Card_Webhook::payload( 'spent', $card, array( 'id' => 1 ), $delivery, '1043', 'https://skinroom.is', '2026-10-05 16:00:00' );
+		$spent = Gift_Card_Webhook::payload( 'spent', $card, array( 'id' => 1 ), $delivery, '999999', 'https://shop.example', '2026-10-05 16:00:00' );
 		$this->assertNull( $spent['delivery'], 'never leak a code on other events' );
 		// The raw code, formatted or not (code_last4 'K9QZ' is in the card by design).
 		foreach ( array( 'spent', 'adjusted', 'refunded', 'released' ) as $event ) {
-			$json = wp_json_encode( Gift_Card_Webhook::payload( $event, $card, array( 'id' => 1 ), $delivery, '1043', 'https://skinroom.is', '2026-10-05 16:00:00' ) );
+			$json = wp_json_encode( Gift_Card_Webhook::payload( $event, $card, array( 'id' => 1 ), $delivery, '999999', 'https://shop.example', '2026-10-05 16:00:00' ) );
 			foreach ( array( 'ABCD-EFGH', 'ABCDEFGH', 'abcdefgh' ) as $needle ) {
 				$this->assertStringNotContainsString( $needle, $json, "{$event} leaks {$needle}" );
 			}
 		}
 
-		$send = Gift_Card_Webhook::payload( 'send', $card, null, array_merge( $delivery, array( 'reason' => 'resend' ) ), '1043', 'u', 't' );
+		$send = Gift_Card_Webhook::payload( 'send', $card, null, array_merge( $delivery, array( 'reason' => 'resend' ) ), '999999', 'u', 't' );
 		$this->assertSame( 'resend', $send['delivery']['reason'] );
 	}
 

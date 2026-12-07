@@ -30,9 +30,17 @@ class Threshold_CalculatorTest extends TestCase {
 		$this->assertFalse( $r['unlocked'] );
 	}
 
-	public function test_ignore_discounts_keeps_coupons_counting(): void {
+	public function test_ignore_discounts_counts_the_coupon_amount_but_still_removes_coupon_tax(): void {
 		$r = Threshold_Calculator::compute( 100.0, 99.2, 10.0, 2.4, true, true );
-		// Discount ignored, discount tax still removed like WC core: 99.2 - 2.4 = 96.8
+		// Pins what the bar does today, NOT what current WooCommerce does.
+		// The coupon amount (10) is ignored, the coupon tax (2.4) is still
+		// taken off: 99.2 - 2.4 = 96.8, so 3.2 to go.
+		// WooCommerce had that order up to 8.0. From 8.1 on,
+		// WC_Shipping_Free_Shipping::is_available() takes off neither when
+		// "ignore discounts" is on (99.2, so 0.8 to go). On those versions the
+		// bar asks for the coupon tax more than WooCommerce needs; it never
+		// shows free shipping WooCommerce refuses. assets/js/checkout-bar.js
+		// does the same sum.
 		$this->assertSame( 3.2, $r['remaining'] );
 
 		$r = Threshold_Calculator::compute( 100.0, 100.0, 10.0, 0.0, false, true );

@@ -371,4 +371,133 @@ class Spend_HandlerTest extends TestCase {
 		$cash->update_status( 'refunded' );
 		$this->assertSame( 500.0, $this->ledger->balance( self::KEY ), 'positive total: refund_as_credit handles it' );
 	}
+
+	// ── Refund-as-credit expiry (Refund_Handler::original_expiry) ───────
+
+	/**
+	 * Two earn rows, one 4000 spend that uses up both (soonest expiry first).
+	 * original_expiry() compares against the real clock, so the ledger clock
+	 * and the expiry dates follow it too.
+	 *
+	 * @param int         $order_id Order id.
+	 * @param string|null $first    expires_at of the 1000 row.
+	 * @param string|null $second   expires_at of the 3000 row.
+	 * @return array { order: Spend_Test_Order, ids: int[] }
+	 */
+	private function spend_across_two_earn_rows( int $order_id, $first, $second ): array {
+		$this->ledger->now = gmdate( 'Y-m-d H:i:s' );
+		$a                 = $this->ledger->add_credit( array( 'customer_key' => self::KEY, 'user_id' => 5, 'idem_key' => 'earn:a', 'amount' => 1000, 'expires_at' => $first ) );
+		$b                 = $this->ledger->add_credit( array( 'customer_key' => self::KEY, 'user_id' => 5, 'idem_key' => 'earn:b', 'amount' => 3000, 'expires_at' => $second ) );
+		$ids               = array( (int) $a['row']->id, (int) $b['row']->id );
+
+		$order = $this->order( $order_id, 4000, 10000, 'processing' );
+		$this->handler->on_classic_order_processed( $order_id, array(), $order );
+		$this->assertSame( 0.0, $this->ledger->balance( self::KEY ), 'both rows used up' );
+
+		$spend = $this->ledger->get( (int) $order->meta[ Spend_Handler::META_SPEND_ID ] );
+		$meta  = json_decode( (string) $spend->meta, true );
+		$this->assertEqualsCanonicalizing( $ids, array_map( 'intval', array_keys( $meta['allocated'] ) ), 'the spend took from both earn rows' );
+
+		return array(
+			'order' => $order,
+			'ids'   => $ids,
+		);
+	}
+
+	private function in_days( int $days ): string {
+		return gmdate( 'Y-m-d H:i:s', time() + $days * 86400 );
+	}
+
+	/** Half of the 4000 spend comes back as the refund_credit row. */
+	private function refund_half_as_credit( Spend_Test_Order $order, int $refund_id ) {
+		$this->call( new Refund_Handler( $this->ledger ), 'refund_as_credit', array( $order, new WC_Order_Refund( $refund_id, 3000.0 ), 0.5, 0 ) );
+		$row = $this->ledger->find_by_idem( 'refund_credit:' . $refund_id );
+		$this->assertNotNull( $row, 'refund_credit row written' );
+		$this->assertSame( 2000.0, (float) $row->amount );
+		return $row;
+	}
+
+	public function test_refunded_credit_takes_the_latest_expiry_of_the_earn_rows_it_came_from(): void {
+		$soon = $this->in_days( 1 );
+		$late = $this->in_days( 10 );
+		$seed = $this->spend_across_two_earn_rows( 530, $soon, $late );
+
+		$row = $this->refund_half_as_credit( $seed['order'], 930 );
+
+		$this->assertSame( $late, $row->expires_at, 'latest of the two, not the soonest' );
+		$this->assertSame( 2000.0, $this->ledger->balance( self::KEY ), 'returned credit is spendable' );
+	}
+
+	public function test_refunded_credit_never_expires_when_any_source_earn_row_never_expires(): void {
+		$seed = $this->spend_across_two_earn_rows( 531, $this->in_days( 1 ), null );
+
+		$row = $this->refund_half_as_credit( $seed['order'], 931 );
+
+		$this->assertNull( $row->expires_at, 'one never-expiring source row wins over a dated one' );
+	}
+
+	public function test_refunded_credit_gets_the_store_default_when_every_source_row_has_expired(): void {
+		$GLOBALS['__seo_options'][ Settings::OPTION ] = array( 'enabled' => true, 'expiry_days' => 30 );
+		$seed = $this->spend_across_two_earn_rows( 532, $this->in_days( 1 ), $this->in_days( 10 ) );
+		// Time passes: both source rows are past their date when the refund comes.
+		// (Set after the spend: the ledger never spends an expired row.)
+		$this->ledger->rows[ $seed['ids'][0] ]->expires_at = $this->in_days( -20 );
+		$this->ledger->rows[ $seed['ids'][1] ]->expires_at = $this->in_days( -10 );
+
+		$earliest = $this->in_days( 30 );
+		$row      = $this->refund_half_as_credit( $seed['order'], 932 );
+		$latest   = $this->in_days( 30 );
+
+		$this->assertNotNull( $row->expires_at );
+		$this->assertGreaterThanOrEqual( $earliest, $row->expires_at, 'store default counted from now, not the dead date' );
+		$this->assertLessThanOrEqual( $latest, $row->expires_at );
+		$this->assertSame( 2000.0, $this->ledger->balance( self::KEY ), 'returned credit is not dead on arrival' );
+	}
+
+	public function test_refunded_credit_never_expires_when_source_rows_expired_and_store_has_no_expiry(): void {
+		$seed = $this->spend_across_two_earn_rows( 533, $this->in_days( 1 ), $this->in_days( 10 ) );
+		$this->ledger->rows[ $seed['ids'][0] ]->expires_at = $this->in_days( -20 );
+		$this->ledger->rows[ $seed['ids'][1] ]->expires_at = $this->in_days( -10 );
+
+		$row = $this->refund_half_as_credit( $seed['order'], 933 );
+
+		$this->assertNull( $row->expires_at, 'expiry_days unset: no expiry' );
+		$this->assertSame( 2000.0, $this->ledger->balance( self::KEY ) );
+	}
+
+	public function test_refunded_credit_keeps_a_still_valid_date_even_when_the_other_source_row_expired(): void {
+		$GLOBALS['__seo_options'][ Settings::OPTION ] = array( 'enabled' => true, 'expiry_days' => 30 );
+		$late = $this->in_days( 10 );
+		$seed = $this->spend_across_two_earn_rows( 534, $this->in_days( 1 ), $late );
+		$this->ledger->rows[ $seed['ids'][0] ]->expires_at = $this->in_days( -20 );
+
+		$row = $this->refund_half_as_credit( $seed['order'], 934 );
+
+		$this->assertSame( $late, $row->expires_at, 'the store default only steps in when the latest date is past' );
+	}
+
+	public function test_original_expiry_reads_the_spend_allocation(): void {
+		$this->ledger->now = gmdate( 'Y-m-d H:i:s' );
+		$handler           = new Refund_Handler( $this->ledger );
+		$soon              = $this->in_days( 1 );
+		$late              = $this->in_days( 10 );
+		$a                 = $this->ledger->add_credit( array( 'customer_key' => self::KEY, 'user_id' => 5, 'idem_key' => 'earn:a', 'amount' => 1000, 'expires_at' => $late ) );
+		$b                 = $this->ledger->add_credit( array( 'customer_key' => self::KEY, 'user_id' => 5, 'idem_key' => 'earn:b', 'amount' => 1000, 'expires_at' => $soon ) );
+		$late_id           = (int) $a['row']->id;
+		$soon_id           = (int) $b['row']->id;
+
+		$this->assertNull( $this->call( $handler, 'original_expiry', array( 9999 ) ), 'unknown spend row' );
+		$this->assertNull( $this->call( $handler, 'original_expiry', array( $late_id ) ), 'row without meta' );
+
+		// Hand-built spend rows (type "reverse" only so add_credit accepts them; original_expiry reads meta alone).
+		$no_map = $this->ledger->add_credit( array( 'customer_key' => self::KEY, 'idem_key' => 'x:no-map', 'amount' => 1, 'type' => 'reverse', 'meta' => array( 'order' => 1 ) ) );
+		$this->assertNull( $this->call( $handler, 'original_expiry', array( (int) $no_map['row']->id ) ), 'meta without an allocation map' );
+
+		$gone = $this->ledger->add_credit( array( 'customer_key' => self::KEY, 'idem_key' => 'x:gone', 'amount' => 1, 'type' => 'reverse', 'meta' => array( 'allocated' => array( $late_id => 1, 9999 => 1 ) ) ) );
+		$this->assertNull( $this->call( $handler, 'original_expiry', array( (int) $gone['row']->id ) ), 'a source row that cannot be read gives no expiry' );
+
+		// Latest date first in the map: the answer is the latest date, not the last one read.
+		$unordered = $this->ledger->add_credit( array( 'customer_key' => self::KEY, 'idem_key' => 'x:unordered', 'amount' => 1, 'type' => 'reverse', 'meta' => array( 'allocated' => array( $late_id => 1, $soon_id => 1 ) ) ) );
+		$this->assertSame( $late, $this->call( $handler, 'original_expiry', array( (int) $unordered['row']->id ) ) );
+	}
 }

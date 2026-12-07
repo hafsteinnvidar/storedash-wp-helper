@@ -1606,7 +1606,7 @@ class Product_Enquiry_Widget extends \Elementor\Widget_Base {
 		if ( class_exists( '\\StoreDash\\Services\\Enquiry\\Enquiry_Config' )
 			&& ! \StoreDash\Services\Enquiry\Enquiry_Config::is_entitled() ) {
 			if ( \Elementor\Plugin::$instance->editor->is_edit_mode() ) {
-				echo '<div class="storedash-enquiry-unavailable">' . esc_html__( 'Product enquiries are not included in your current StoreDash plan, so this form is hidden on your store.', 'storedash' ) . '</div>';
+				echo '<div class="storedash-enquiry-unavailable">' . esc_html__( 'Product enquiries are not included in your current Storedash plan, so this form is hidden on your store.', 'storedash' ) . '</div>';
 			}
 			return;
 		}
@@ -1620,14 +1620,9 @@ class Product_Enquiry_Widget extends \Elementor\Widget_Base {
 			return;
 		}
 
-		$settings     = $this->get_settings_for_display();
-		$product_id   = $product->get_id();
-		$variation_id = 0;
+		$settings = $this->get_settings_for_display();
 
-		if ( $product->is_type( 'variation' ) ) {
-			$variation_id = $product->get_id();
-			$product_id   = $product->get_parent_id();
-		}
+		list( $product_id, $variation_id ) = $this->enquiry_product_ids();
 
 		$unique_id = 'storedash-enquiry-' . $this->get_id();
 
@@ -1672,13 +1667,22 @@ class Product_Enquiry_Widget extends \Elementor\Widget_Base {
 	}
 
 	/**
-	 * Render the form HTML
+	 * Product and variation IDs the enquiry is about, from the product being
+	 * viewed.
+	 *
+	 * A variation is reported as its parent product plus its own ID. This is
+	 * the one place both the wrapper's and the form's data attributes come
+	 * from; the widget script reads the form's first and falls back to the
+	 * wrapper's, so the two must never be derived separately.
+	 *
+	 * @return int[] Product ID, then variation ID (0 when there is none).
 	 */
-	protected function render_form( array $settings ): void {
+	private function enquiry_product_ids(): array {
+		global $product;
+
 		$product_id   = 0;
 		$variation_id = 0;
 
-		global $product;
 		if ( $product ) {
 			$product_id = $product->get_id();
 			if ( $product->is_type( 'variation' ) ) {
@@ -1686,6 +1690,15 @@ class Product_Enquiry_Widget extends \Elementor\Widget_Base {
 				$product_id   = $product->get_parent_id();
 			}
 		}
+
+		return array( $product_id, $variation_id );
+	}
+
+	/**
+	 * Render the form HTML
+	 */
+	protected function render_form( array $settings ): void {
+		list( $product_id, $variation_id ) = $this->enquiry_product_ids();
 
 		$submit_class = 'storedash-enquiry-submit';
 		if ( ! empty( $settings['button_hover_animation'] ) ) {
@@ -1710,7 +1723,6 @@ class Product_Enquiry_Widget extends \Elementor\Widget_Base {
 			<?php endif; ?>
 
 			<form class="storedash-enquiry-form-fields" data-product-id="<?php echo esc_attr( $product_id ); ?>" data-variation-id="<?php echo esc_attr( $variation_id ); ?>" data-success-message="<?php echo esc_attr( $settings['success_message'] ); ?>" data-submitting-text="<?php echo esc_attr( $settings['submitting_text'] ); ?>">
-				<?php wp_nonce_field( 'storedash_enquiry_submit', 'storedash_enquiry_nonce' ); ?>
 
 				<?php if ( $settings['show_name_field'] === 'yes' ) : ?>
 					<div class="storedash-enquiry-field">

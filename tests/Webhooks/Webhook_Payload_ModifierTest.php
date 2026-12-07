@@ -4,6 +4,11 @@
  * variation webhooks gain the variations-REST image/gallery fields, strictly
  * additively, and only fields WooCommerce actually returns.
  *
+ * There is no wc_get_webhook() in this runtime, so modify_webhook_payload()
+ * always stops at the destination check here. What runs behind that check is
+ * pinned in process-isolated files: Webhook_Variation_Enrichment_DestinationTest
+ * (variation fields) and Webhook_Order_Notes_DestinationTest (order notes).
+ *
  * @package StoreDash\Tests
  */
 
@@ -77,5 +82,25 @@ class Webhook_Payload_ModifierTest extends TestCase {
 		$modifier = new StoreDash_Webhook_Payload_Modifier();
 		$payload  = array( 'id' => 11, 'type' => 'variation' );
 		$this->assertSame( $payload, $modifier->modify_webhook_payload( $payload, 'product', 11, 99 ) );
+	}
+
+	public function test_order_payload_gets_no_notes_when_destination_cannot_be_checked(): void {
+		// Same runtime, the private side: a webhook that cannot be proven to be
+		// StoreDash-bound must not get the order notes. (The gate itself — which
+		// hosts count — is pinned in Webhook_Order_Notes_DestinationTest; the
+		// enrichment that runs behind it in Webhook_Variation_Enrichment_DestinationTest.)
+		$modifier = new StoreDash_Webhook_Payload_Modifier();
+		$payload  = array(
+			'id'     => 501,
+			'status' => 'processing',
+		);
+		$this->assertSame( $payload, $modifier->modify_webhook_payload( $payload, 'order', 501, 99 ) );
+	}
+
+	public function test_other_resources_are_passed_through(): void {
+		$modifier = new StoreDash_Webhook_Payload_Modifier();
+		$payload  = array( 'id' => 7 );
+		$this->assertSame( $payload, $modifier->modify_webhook_payload( $payload, 'customer', 7, 99 ) );
+		$this->assertSame( $payload, $modifier->modify_webhook_payload( $payload, 'coupon', 7, 99 ) );
 	}
 }

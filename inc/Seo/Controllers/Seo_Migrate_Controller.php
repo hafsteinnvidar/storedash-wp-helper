@@ -168,6 +168,8 @@ class Seo_Migrate_Controller extends Abstract_Seo_Controller {
 				$this->migrate_one( $from, $object, $target, $args, $out );
 			}
 		}
+		// One sitemap-cache clear per page when robots / canonical were written (never on a dry run).
+		$this->writer->announce_changes();
 
 		// Counts (wp_count_posts / wp_count_terms) and the fetched page can
 		// disagree (caps, private posts). A page that processed nothing must
@@ -355,6 +357,8 @@ class Seo_Migrate_Controller extends Abstract_Seo_Controller {
 				$rows              = array();
 			}
 			$result = Migration_Map::rankmath_redirects( $rows, self::MAX_REDIRECTS );
+			// A full read means later rows were never fetched, even when filtering left fewer than the cap.
+			$result['truncated'] = $result['truncated'] || count( $rows ) > self::MAX_REDIRECTS;
 		}
 
 		$out['redirects']           = $result['redirects'];

@@ -63,6 +63,21 @@ if ( ! class_exists( 'WC_Product' ) ) {
 		public function is_type( $type ) {
 			return $this->type === $type;
 		}
+
+		// Sale schedule (DateTime|null, like WC_DateTime). Null = unscheduled,
+		// so a product that sets only sale_price is on sale, as before.
+		/** @var \DateTimeInterface|null */
+		public $date_on_sale_from = null;
+		/** @var \DateTimeInterface|null */
+		public $date_on_sale_to = null;
+
+		public function get_date_on_sale_from( $context = 'view' ) {
+			return $this->date_on_sale_from;
+		}
+
+		public function get_date_on_sale_to( $context = 'view' ) {
+			return $this->date_on_sale_to;
+		}
 	}
 }
 
@@ -182,6 +197,13 @@ if ( ! class_exists( 'StoreDash_Helpers' ) ) {
 
 		// Opt-in handler surface: mirror the real option-backed resolution so
 		// the SMS/e-mail checkout tests exercise the same fallback rules.
+		//
+		// NOT mirrored: the real method returns '' until the store is connected
+		// (store id + webhook secret). This stub has no such gate — many suites
+		// count on it resolving without a connection — so a webhook sent before
+		// the store is connected cannot be seen through it. The real gate is
+		// pinned in tests/Optin/Opt_In_Connection_GateTest.php (child process,
+		// real StoreDash_Helpers).
 		public static function resolve_webhook_url( $option, $default ) {
 			$configured = get_option( $option, null );
 			if ( null === $configured || false === $configured ) {
@@ -202,6 +224,16 @@ if ( ! class_exists( 'StoreDash_Helpers' ) ) {
 
 		public static function get_client_ip() {
 			return '127.0.0.1';
+		}
+
+		/** Mirrors the real helper: on, unless a test turns it off via `$GLOBALS['__test_ssl_verify']`. */
+		public static function get_ssl_verify(): bool {
+			return ! isset( $GLOBALS['__test_ssl_verify'] ) || (bool) $GLOBALS['__test_ssl_verify'];
+		}
+
+		/** Mirrors the real check: headless storefronts send `X-StoreDash-Storefront: 1`. */
+		public static function is_storefront_request(): bool {
+			return isset( $_SERVER['HTTP_X_STOREDASH_STOREFRONT'] ) && '1' === $_SERVER['HTTP_X_STOREDASH_STOREFRONT'];
 		}
 	}
 }
@@ -258,10 +290,11 @@ if ( ! function_exists( 'get_term_children' ) ) {
 }
 
 // Class under test (required directly; no WordPress autoloader needed).
+// The sale-check trait goes first: the engine classes below `use` it.
+require_once __DIR__ . '/../inc/Discounts/Engine/Trait_Sale_Check.php';
 require_once __DIR__ . '/../inc/Discounts/Engine/Discount_Priority_Resolver.php';
 require_once __DIR__ . '/../inc/Discounts/Engine/Discount_Resolver.php';
 require_once __DIR__ . '/../inc/Discounts/Engine/Cart_Discount_Orchestrator.php';
-require_once __DIR__ . '/../inc/Discounts/Engine/Trait_Sale_Check.php';
 require_once __DIR__ . '/../inc/Discounts/Engine/Discount_Matcher.php';
 require_once __DIR__ . '/../inc/Discounts/Engine/Dynamic_Price_Display.php';
 

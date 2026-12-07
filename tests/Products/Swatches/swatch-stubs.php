@@ -7,12 +7,23 @@
  * assert exact meta operations. Attachments are `$GLOBALS['__swatch_attachments']`
  * (id => full URL).
  *
+ * Image sideloads never fetch anything: `media_sideload_image()` adds an
+ * attachment to `__swatch_attachments`, remembers the remote URL in
+ * `$GLOBALS['__swatch_source_urls']` (url => id, WordPress's `_source_url`
+ * meta) and logs to `$GLOBALS['__swatch_sideloads']`; a URL listed in
+ * `$GLOBALS['__swatch_sideload_failures']` fails instead. Deletions are logged
+ * to `$GLOBALS['__swatch_deleted_attachments']`.
+ *
  * @package StoreDash\Tests\Products\Swatches
  */
 
-$GLOBALS['__swatch_meta']        = array();
-$GLOBALS['__swatch_meta_log']    = array();
-$GLOBALS['__swatch_attachments'] = array();
+$GLOBALS['__swatch_meta']                = array();
+$GLOBALS['__swatch_meta_log']            = array();
+$GLOBALS['__swatch_attachments']         = array();
+$GLOBALS['__swatch_source_urls']         = array();
+$GLOBALS['__swatch_sideloads']           = array();
+$GLOBALS['__swatch_sideload_failures']   = array();
+$GLOBALS['__swatch_deleted_attachments'] = array();
 
 if ( ! function_exists( 'get_term_meta' ) ) {
 	function get_term_meta( $term_id, $key = '', $single = false ) {
@@ -87,6 +98,44 @@ if ( ! function_exists( 'attachment_url_to_postid' ) ) {
 	}
 }
 
+if ( ! function_exists( 'get_posts' ) ) {
+	// Only the `_source_url` attachment lookup is modelled.
+	function get_posts( $args = array() ) {
+		if ( 'attachment' !== ( $args['post_type'] ?? '' ) || '_source_url' !== ( $args['meta_key'] ?? '' ) ) {
+			return array();
+		}
+		$url = $args['meta_value'] ?? '';
+		return isset( $GLOBALS['__swatch_source_urls'][ $url ] ) ? array( $GLOBALS['__swatch_source_urls'][ $url ] ) : array();
+	}
+}
+
+if ( ! function_exists( 'media_sideload_image' ) ) {
+	function media_sideload_image( $file, $post_id = 0, $desc = null, $return_type = 'html' ) {
+		if ( in_array( $file, $GLOBALS['__swatch_sideload_failures'], true ) ) {
+			return new WP_Error( 'http_404', 'Not Found' );
+		}
+		$id = max( array_merge( array( 1000 ), array_keys( $GLOBALS['__swatch_attachments'] ) ) ) + 1;
+
+		$GLOBALS['__swatch_attachments'][ $id ]   = 'https://shop.example/wp-content/uploads/sideloaded-' . $id . '.png';
+		$GLOBALS['__swatch_source_urls'][ $file ] = $id;
+		$GLOBALS['__swatch_sideloads'][]          = array( $file, $id );
+		return $id;
+	}
+}
+
+if ( ! function_exists( 'wp_delete_attachment' ) ) {
+	function wp_delete_attachment( $post_id, $force_delete = false ) {
+		$post_id = (int) $post_id;
+		if ( ! isset( $GLOBALS['__swatch_attachments'][ $post_id ] ) ) {
+			return false;
+		}
+		unset( $GLOBALS['__swatch_attachments'][ $post_id ] );
+		$GLOBALS['__swatch_source_urls']           = array_diff( $GLOBALS['__swatch_source_urls'], array( $post_id ) );
+		$GLOBALS['__swatch_deleted_attachments'][] = array( $post_id, $force_delete );
+		return true;
+	}
+}
+
 require_once __DIR__ . '/../../../inc/Products/Swatches/Swatch_Provider_Interface.php';
 require_once __DIR__ . '/../../../inc/Products/Swatches/Abstract_Provider.php';
 require_once __DIR__ . '/../../../inc/Products/Swatches/Emran_Provider.php';
@@ -102,10 +151,14 @@ require_once __DIR__ . '/../../../inc/Products/Swatches/Store_API_Extension.php'
 final class Swatch_Test_Fixtures {
 
 	public static function reset(): void {
-		$GLOBALS['__swatch_meta']        = array();
-		$GLOBALS['__swatch_meta_log']    = array();
-		$GLOBALS['__swatch_attachments'] = array();
-		$GLOBALS['__seo_options']        = array();
+		$GLOBALS['__swatch_meta']                = array();
+		$GLOBALS['__swatch_meta_log']            = array();
+		$GLOBALS['__swatch_attachments']         = array();
+		$GLOBALS['__swatch_source_urls']         = array();
+		$GLOBALS['__swatch_sideloads']           = array();
+		$GLOBALS['__swatch_sideload_failures']   = array();
+		$GLOBALS['__swatch_deleted_attachments'] = array();
+		$GLOBALS['__seo_options']                = array();
 	}
 
 	public static function emran( bool $active = true ): \StoreDash\Products\Swatches\Emran_Provider {

@@ -140,7 +140,6 @@ class Enquiry_Renderer {
 				data-variation-id="<?php echo esc_attr( (string) $variation_id ); ?>"
 				data-success-message="<?php echo esc_attr( self::copy( $config, 'success_message' ) ); ?>"
 				data-submitting-text="<?php echo esc_attr( self::copy( $config, 'submitting_text' ) ); ?>">
-				<?php wp_nonce_field( 'storedash_enquiry_submit', 'storedash_enquiry_nonce' ); ?>
 
 				<?php if ( Enquiry_Config::FIELD_OFF !== $name_mode ) : ?>
 					<div class="storedash-enquiry-field">

@@ -65,6 +65,12 @@ if ( ! function_exists( 'trailingslashit' ) ) {
 		return rtrim( $value, '/' ) . '/';
 	}
 }
+// StoreDash_REST_Route::current() parses REQUEST_URI with wp_parse_url().
+if ( ! function_exists( 'wp_parse_url' ) ) {
+	function wp_parse_url( $url, $component = -1 ) {
+		return parse_url( $url, $component );
+	}
+}
 if ( ! function_exists( 'wc_api_hash' ) ) {
 	function wc_api_hash( $key ) {
 		return 'hashed_' . $key;
@@ -137,6 +143,9 @@ class SD_Test_WPDB {
 	}
 }
 
+// The auth handler scopes itself through StoreDash_REST_Route; load it here so
+// this file also runs on its own (not only next to its sibling test files).
+require_once __DIR__ . '/../../inc/core/class-storedash-rest-route.php';
 require_once __DIR__ . '/../../inc/core/class-storedash-auth-handler.php';
 
 /**

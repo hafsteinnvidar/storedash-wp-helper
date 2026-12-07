@@ -118,24 +118,40 @@ class Waitlist_Stock {
 
 		$statuses = self::lookup_stock_statuses( $children );
 
-		$oos_ids = array();
+		$oos_ids   = array();
+		$published = 0;
 		foreach ( $children as $child_id ) {
+			$row = isset( $statuses[ $child_id ] ) ? $statuses[ $child_id ] : null;
+
+			// get_children() also returns disabled (private) variations. A shopper
+			// can never buy those, so they are not offered and do not count
+			// towards "all out of stock".
+			if ( null !== $row && 'publish' !== $row['post_status'] ) {
+				continue;
+			}
+
 			// A child missing from the lookup table is resolved individually
 			// rather than assumed in stock — the lookup table is normally kept
 			// in sync by WooCommerce, but a partially-regenerated table must not
 			// silently hide waitlist-eligible variations.
-			if ( ! array_key_exists( $child_id, $statuses ) ) {
+			if ( null === $row || null === $row['stock_status'] ) {
 				$child = wc_get_product( $child_id );
-				if ( $child && ! $child->is_in_stock() ) {
+				if ( ! $child || 'publish' !== $child->get_status() ) {
+					continue;
+				}
+				++$published;
+				if ( ! $child->is_in_stock() ) {
 					$oos_ids[] = $child_id;
 				}
 				continue;
 			}
 
+			++$published;
+
 			// Only 'outofstock' is waitlist-eligible. 'onbackorder' is purchasable
 			// (WC's is_in_stock() is true), and create_entry rejects in-stock
 			// variations — listing it would offer a choice that always errors.
-			if ( 'outofstock' === $statuses[ $child_id ] ) {
+			if ( 'outofstock' === $row['stock_status'] ) {
 				$oos_ids[] = $child_id;
 			}
 		}
@@ -154,7 +170,7 @@ class Waitlist_Stock {
 		return array(
 			'eligible'     => true,
 			'is_variable'  => true,
-			'all_oos'      => count( $oos_ids ) === count( $children ),
+			'all_oos'      => count( $oos_ids ) === $published,
 			'variations'   => self::build_variation_labels( $oos_ids ),
 			'product_id'   => $product_id,
 			'variation_id' => 0,
@@ -162,10 +178,13 @@ class Waitlist_Stock {
 	}
 
 	/**
-	 * Fetch stock statuses for a set of product IDs from the Woo lookup table.
+	 * Fetch post status and stock status for a set of product IDs.
+	 *
+	 * Stock status comes from the Woo lookup table and is null when the
+	 * product has no row there. IDs with no post at all are absent from the map.
 	 *
 	 * @param int[] $ids Product IDs.
-	 * @return array<int, string> Map of product ID => stock status.
+	 * @return array<int, array{post_status:string,stock_status:?string}> Map keyed by product ID.
 	 */
 	private static function lookup_stock_statuses( array $ids ): array {
 		global $wpdb;
@@ -180,7 +199,10 @@ class Waitlist_Stock {
 		$placeholders = implode( ',', array_fill( 0, count( $ids ), '%d' ) );
 		$rows         = $wpdb->get_results(
 			$wpdb->prepare(
-				"SELECT product_id, stock_status FROM {$table} WHERE product_id IN ({$placeholders})", // phpcs:ignore
+				"SELECT p.ID AS product_id, p.post_status, l.stock_status
+				 FROM {$wpdb->posts} p
+				 LEFT JOIN {$table} l ON l.product_id = p.ID
+				 WHERE p.ID IN ({$placeholders})", // phpcs:ignore
 				$ids
 			)
 		);
@@ -188,7 +210,10 @@ class Waitlist_Stock {
 
 		$map = array();
 		foreach ( (array) $rows as $row ) {
-			$map[ (int) $row->product_id ] = (string) $row->stock_status;
+			$map[ (int) $row->product_id ] = array(
+				'post_status'  => (string) $row->post_status,
+				'stock_status' => null === $row->stock_status ? null : (string) $row->stock_status,
+			);
 		}
 
 		return $map;

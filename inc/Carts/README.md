@@ -13,24 +13,22 @@ authenticated `storedash/v1` cart routes.
 
 ```
 Carts/
-├── Abstract_Carts_Controller.php       # Base controller (permissions, table name)
 ├── Carts_Manager.php                   # Main initialization and coordination
-├── Route_Registry.php                  # REST API route registration
-├── Contracts/
-│   └── Carts_Controller_Interface.php  # Interface for all controllers
+├── Route_Registry.php                  # REST API route registration + permission gate
 └── Controllers/
     └── Carts_Settings_Controller.php   # GET/POST /carts/settings
 ```
 
 ### Key Components
 
-1. **Abstract_Carts_Controller**: Shared functionality —
-   - `check_permission()` - `manage_woocommerce` capability check
-   - `get_table_name()` - Database table name helper
+1. **Route_Registry**: Registers both routes under the `storedash/v1` namespace. The
+   permission gate lives here: every route's `permission_callback` is
+   `StoreDash\Core\Base_Permissions::check_permission` (`inc/core/class-base-permissions.php`,
+   a `manage_woocommerce` capability check).
+   The controller holds no permission logic. `Base_Permissions` is shared with other
+   modules, so a cart-only rule belongs in this registry's `permission_callback`.
 
-2. **Route_Registry**: Centralizes all route registration under the `storedash/v1` namespace
-
-3. **Carts_Settings_Controller**: Reads/writes the cart-tracking settings synced from the dashboard
+2. **Carts_Settings_Controller**: Reads/writes the cart-tracking settings synced from the dashboard
 
 ## API Endpoints
 
@@ -54,8 +52,10 @@ Carts/
 
 ## Testing
 
+`tests/Carts/Carts_Settings_ControllerTest.php` pins the stored values and the response shape.
+
 1. Verify both `/carts/settings` methods return identical responses to the dashboard's expectations
-2. Confirm permission checks reject non-`manage_woocommerce` users
+2. Confirm `Base_Permissions::check_permission` rejects non-`manage_woocommerce` users
 
 ## Future Enhancements
 

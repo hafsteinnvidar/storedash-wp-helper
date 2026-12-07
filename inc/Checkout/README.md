@@ -60,11 +60,14 @@ Checkout/
 - On only when `free_shipping_bar.enabled` AND `threshold > 0`; surfaces from `show_on`.
 - Arithmetic mirrors `WC_Shipping_Free_Shipping::is_available()` (`Threshold_Calculator`);
   `include_tax`: `woo` follows the cart tax display, `incl`/`excl` force.
-- Classic: `woocommerce_before_cart` / `woocommerce_before_checkout_form` + fragment key `.storedash-fs-bar`.
+- Classic: `woocommerce_before_cart` / `woocommerce_before_checkout_form`. Checkout refreshes through the
+  fragment key `.storedash-fs-bar` (`update_order_review`). Cart refreshes through cart.js's form swap: a fresh
+  `<template class="storedash-fs-bar-fresh">` copy is printed inside the cart form (`woocommerce_cart_actions`) and
+  an inline script on `wc-cart` swaps it in on `updated_wc_div` (cart fragments are not loaded on the cart page).
   Blocks: `<template id="storedash-fs-bar-tpl">` in `wp_footer` + `checkout-bar.js` subscribing to `wc/store/cart`.
 - Markup `.storedash-fs-bar[.is-unlocked][.is-hidden] > __text + __track > __fill`; tokens as
   `--sd-fs-bg/fg/accent/radius`. Copy `{amount}` via `str_replace`, never sprintf.
-- Tests: `tests/Checkout/Threshold_CalculatorTest.php`.
+- Tests: `tests/Checkout/Threshold_CalculatorTest.php`, `tests/Checkout/Free_Shipping_Bar_Cart_RefreshTest.php`.
 
 ## Testing
 

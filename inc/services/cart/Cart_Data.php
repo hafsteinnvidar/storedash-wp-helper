@@ -152,7 +152,7 @@ class Cart_Data {
 		} elseif ( is_user_logged_in() && is_email( wp_get_current_user()->user_email ) ) {
 			$this->email = sanitize_email( wp_get_current_user()->user_email );
 			// phpcs:ignore WordPress.Security.NonceVerification.Missing -- WooCommerce checkout nonce already verified
-		} elseif ( ! empty( $_POST['email'] ) && is_email( wp_unslash( $_POST['email'] ) ) ) {
+		} elseif ( ! empty( $_POST['email'] ) && is_string( $_POST['email'] ) && is_email( wp_unslash( $_POST['email'] ) ) ) {
 			// phpcs:ignore WordPress.Security.NonceVerification.Missing -- WooCommerce checkout nonce already verified
 			$this->email = sanitize_email( wp_unslash( $_POST['email'] ) );
 		}

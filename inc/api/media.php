@@ -353,6 +353,42 @@ class StoreDash_API_Media {
 	}
 
 	/**
+	 * File name to sideload a downloaded file under.
+	 *
+	 * @param string $url URL the file was downloaded from.
+	 * @param string $tmp Path of the downloaded temp file.
+	 * @return string
+	 */
+	private function sideload_file_name( $url, $tmp ) {
+		$name = basename( wp_parse_url( $url, PHP_URL_PATH ) );
+
+		// If no filename in URL, generate one
+		if ( empty( $name ) || $name === '/' ) {
+			$name = 'image-' . time();
+
+			// Try to get extension from mime type
+			$file_info = wp_check_filetype( $tmp );
+			if ( $file_info['ext'] ) {
+				$name .= '.' . $file_info['ext'];
+			}
+		} elseif ( false === strpos( $name, '.' ) ) {
+			// A name with no extension at all (".../summer-sale-a1b2c3") is refused
+			// by WordPress as an unknown file type, even for a real image. Name it
+			// after what the downloaded bytes really are — WordPress's own sniff of
+			// the file itself, never the URL or a response header — and only for an
+			// image type this site allows. WordPress re-checks it on sideload.
+			$mime = wp_get_image_mime( $tmp );
+			$exts = $mime ? array_search( $mime, get_allowed_mime_types(), true ) : false;
+			if ( is_string( $exts ) && '' !== $exts ) {
+				$exts  = explode( '|', $exts );
+				$name .= '.' . $exts[0];
+			}
+		}
+
+		return $name;
+	}
+
+	/**
 	 * Upload media from URL
 	 *
 	 * @param WP_REST_Request $request
@@ -430,20 +466,8 @@ class StoreDash_API_Media {
 			\StoreDash_Helpers::debug_log( 'Media Upload from URL: Successfully downloaded to temp file ' . $tmp );
 
 			// Get file name from URL
-			$file_array         = array();
-			$file_array['name'] = basename( wp_parse_url( $url, PHP_URL_PATH ) );
-
-			// If no filename in URL, generate one
-			if ( empty( $file_array['name'] ) || $file_array['name'] === '/' ) {
-				$file_array['name'] = 'image-' . time();
-
-				// Try to get extension from mime type
-				$file_info = wp_check_filetype( $tmp );
-				if ( $file_info['ext'] ) {
-					$file_array['name'] .= '.' . $file_info['ext'];
-				}
-			}
-
+			$file_array             = array();
+			$file_array['name']     = $this->sideload_file_name( $url, $tmp );
 			$file_array['tmp_name'] = $tmp;
 
 			// Use title if provided, otherwise use filename
@@ -632,7 +656,9 @@ class StoreDash_API_Media {
 			// Update post data if needed
 			if ( $update_post ) {
 				$update_data['ID'] = $attachment_id;
-				$result            = wp_update_post( $update_data, true );
+				// REST params arrive unslashed; wp_update_post() expects slashed
+				// data and strips one level — without this a backslash is lost.
+				$result = wp_update_post( wp_slash( $update_data ), true );
 
 				if ( is_wp_error( $result ) ) {
 					return new WP_Error(
@@ -649,7 +675,8 @@ class StoreDash_API_Media {
 			// Handle alt text update separately (it's stored as post meta)
 			if ( $request->has_param( 'alt' ) ) {
 				$alt_text = sanitize_text_field( $request->get_param( 'alt' ) );
-				update_post_meta( $attachment_id, '_wp_attachment_image_alt', $alt_text );
+				// update_post_meta() strips one level of slashes too.
+				update_post_meta( $attachment_id, '_wp_attachment_image_alt', wp_slash( $alt_text ) );
 			}
 
 			// Get updated attachment data

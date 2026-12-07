@@ -66,7 +66,10 @@ class StoreDash_Headless_Checkout {
 	public function parse_request_fallback( $wp ) {
 		// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
 		$request_uri = isset( $_SERVER['REQUEST_URI'] ) ? wp_unslash( $_SERVER['REQUEST_URI'] ) : '';
-		$path        = trim( wp_parse_url( $request_uri, PHP_URL_PATH ), '/' );
+		$path        = wp_parse_url( $request_uri, PHP_URL_PATH );
+		// wp_parse_url() gives null (no path) or false (unparseable) for some
+		// URIs starting with '//'; under strict_types trim() would throw.
+		$path = is_string( $path ) ? trim( $path, '/' ) : '';
 
 		if ( $path === 'storedash-checkout/enter' ) {
 			$wp->query_vars['storedash_checkout_enter'] = '1';

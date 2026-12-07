@@ -81,14 +81,17 @@ add_action(
 	}
 );
 
-// Increase timeout for auth callbacks to app.storedash.io (only needed during onboarding)
+// Give auth callbacks to app.storedash.io at least 30 seconds. Only requests to
+// that callback URL are touched. Nothing writes 'woodash_webhooks_setup', so the
+// filter is registered on every request, not just during onboarding.
 if ( get_option( 'woodash_webhooks_setup' ) !== 'completed' ) {
 	add_filter(
 		'http_request_args',
 		function ( $args, $url ) {
 			if ( strpos( $url, 'app.storedash.io' ) !== false ) {
-				// Increase timeout to 30 seconds for auth callbacks
-				if ( strpos( $url, 'woo-auth/callback' ) !== false ) {
+				// Raise the timeout to 30 seconds for auth callbacks — never lower
+				// it: WooCommerce's own key-delivery POST (WC_Auth) asks for 60.
+				if ( strpos( $url, 'woo-auth/callback' ) !== false && ( ! isset( $args['timeout'] ) || (float) $args['timeout'] < 30 ) ) {
 					$args['timeout'] = 30;
 					StoreDash_Helpers::debug_log( 'Setting timeout to 30s for callback URL' );
 				}

@@ -52,13 +52,11 @@ class StoreDash_Custom_Order_Statuses {
 
 		add_filter( 'wc_order_statuses', array( $this, 'add_to_wc_statuses' ) );
 
-		// Bulk actions on admin orders list (HPOS + legacy)
+		// Bulk actions on admin orders list (HPOS + legacy). Only offered here:
+		// WooCommerce itself carries out any mark_<status> action whose status is
+		// in wc_get_order_statuses() and shows its own "statuses changed" notice.
 		add_filter( 'bulk_actions-woocommerce_page_wc-orders', array( $this, 'add_bulk_actions' ) );
 		add_filter( 'bulk_actions-edit-shop_order', array( $this, 'add_bulk_actions' ) );
-		add_filter( 'handle_bulk_actions-woocommerce_page_wc-orders', array( $this, 'handle_bulk_mark_ready_pickup' ), 10, 3 );
-		add_filter( 'handle_bulk_actions-edit-shop_order', array( $this, 'handle_bulk_mark_ready_pickup' ), 10, 3 );
-
-		add_action( 'admin_notices', array( $this, 'bulk_ready_pickup_admin_notice' ) );
 
 		// HPOS: register in WooCommerce's own post statuses array
 		add_filter( 'woocommerce_register_shop_order_post_statuses', array( $this, 'register_order_post_statuses' ) );
@@ -126,90 +124,19 @@ class StoreDash_Custom_Order_Statuses {
 	}
 
 	/**
-	 * Apply bulk action: set selected orders to ready-pickup (HPOS + legacy list tables).
-	 *
-	 * @param string $redirect_to Redirect URL.
-	 * @param string $action      Bulk action name.
-	 * @param int[]  $ids         Order IDs (or post IDs for legacy CPT list).
-	 * @return string
-	 */
-	public function handle_bulk_mark_ready_pickup( $redirect_to, $action, $ids ) {
-		if ( 'mark_ready-pickup' !== $action ) {
-			return $redirect_to;
-		}
-
-		if ( ! function_exists( 'wc_get_order' ) ) {
-			return $redirect_to;
-		}
-
-		if ( ! current_user_can( 'edit_shop_orders' ) && ! current_user_can( 'manage_woocommerce' ) ) {
-			return $redirect_to;
-		}
-
-		$updated = 0;
-		foreach ( (array) $ids as $id ) {
-			$order_id = absint( $id );
-			if ( ! $order_id ) {
-				continue;
-			}
-
-			$order = wc_get_order( $order_id );
-			if ( ! $order ) {
-				continue;
-			}
-
-			$order->update_status(
-				'ready-pickup',
-				__( 'Bulk action: status changed to Ready for Pickup.', 'storedash' ),
-				true
-			);
-			++$updated;
-		}
-
-		return add_query_arg( 'storedash_bulk_ready_pickup', $updated, $redirect_to );
-	}
-
-	/**
-	 * Success notice after bulk status change.
-	 */
-	public function bulk_ready_pickup_admin_notice(): void {
-		if ( ! isset( $_GET['storedash_bulk_ready_pickup'] ) ) {
-			return;
-		}
-
-		$count = absint( wp_unslash( $_GET['storedash_bulk_ready_pickup'] ) );
-		if ( ! $count ) {
-			return;
-		}
-
-		$screen = get_current_screen();
-		if ( ! $screen || ! in_array( $screen->id, array( 'woocommerce_page_wc-orders', 'edit-shop_order' ), true ) ) {
-			return;
-		}
-
-		echo '<div class="notice notice-success is-dismissible"><p>';
-		printf(
-			esc_html(
-				/* translators: %d: number of orders updated */
-				_n(
-					'%d order updated to Ready for Pickup.',
-					'%d orders updated to Ready for Pickup.',
-					$count,
-					'storedash'
-				)
-			),
-			absint( $count )
-		);
-		echo '</p></div>';
-	}
-
-	/**
 	 * Include custom status in WooCommerce report queries and the "All" count.
 	 *
-	 * @param array $statuses Report statuses (slugs without wc- prefix).
-	 * @return array
+	 * WooCommerce also sends `false` ("no status filter") through this filter
+	 * for the Sales by date refund queries, so the value is not type-hinted and
+	 * anything that is not a status list is returned untouched.
+	 *
+	 * @param array|false $statuses Report statuses (slugs without wc- prefix), or false.
+	 * @return array|false
 	 */
-	public function add_to_report_statuses( array $statuses ): array {
+	public function add_to_report_statuses( $statuses ) {
+		if ( ! is_array( $statuses ) ) {
+			return $statuses;
+		}
 		if ( ! in_array( 'ready-pickup', $statuses, true ) ) {
 			$statuses[] = 'ready-pickup';
 		}

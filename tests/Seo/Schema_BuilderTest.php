@@ -418,18 +418,45 @@ class Schema_BuilderTest extends TestCase {
 	}
 
 	public function test_render_wraps_graph_and_escapes_script_terminator() {
-		$pieces = Schema_Builder::build( self::full_ctx( array( 'product' => self::product_ctx( array( 'description' => 'Evil </script><script>alert(1)</script> & more' ) ) ) ) );
-		$html   = Schema_Builder::render( $pieces );
+		// The payload goes in twice. `description` loses its tags in plain_text()
+		// before render() sees it, so on its own it proves nothing about render().
+		// `name` is passed through untouched (Schema_Output even entity-decodes
+		// it), so a raw `</script>` really reaches render() there.
+		$payload = 'Evil </script><script>alert(1)</script> & more';
+		$pieces  = Schema_Builder::build(
+			self::full_ctx(
+				array(
+					'product' => self::product_ctx(
+						array(
+							'name'        => $payload,
+							'description' => $payload,
+						)
+					),
+				)
+			)
+		);
+		$this->assertSame( $payload, $pieces[3]['name'], 'precondition: the raw tags reach render()' );
+		$html = Schema_Builder::render( $pieces );
 
-		$this->assertStringStartsWith( '<script type="application/ld+json">{"@context":"https://schema.org","@graph":[', $html );
-		$this->assertStringEndsWith( "</script>\n", $html );
+		$open  = '<script type="application/ld+json">';
+		$close = "</script>\n";
+		$this->assertStringStartsWith( $open . '{"@context":"https://schema.org","@graph":[', $html );
+		$this->assertStringEndsWith( $close, $html );
 		$this->assertSame( 1, substr_count( strtolower( $html ), '</script' ), 'only our own closing tag' );
+		$this->assertSame( 1, substr_count( strtolower( $html ), '<script' ), 'only our own opening tag' );
 		$this->assertStringContainsString( '</script>', $html );
 		$this->assertStringNotContainsString( '\\/', $html, 'slashes unescaped' );
 
-		$decoded = json_decode( substr( $html, strlen( '<script type="application/ld+json">' ), -strlen( "</script>\n" ) ), true );
+		$json = substr( $html, strlen( $open ), -strlen( $close ) );
+		$this->assertStringNotContainsString( '<', $json, 'no raw < inside the element (JSON_HEX_TAG)' );
+		$this->assertStringNotContainsString( '>', $json, 'no raw > inside the element (JSON_HEX_TAG)' );
+		$this->assertStringNotContainsString( '&', $json, 'no raw & inside the element (JSON_HEX_AMP)' );
+		$this->assertStringContainsString( 'Evil \\u003C/script\\u003E\\u003Cscript\\u003Ealert(1)\\u003C/script\\u003E \\u0026 more', $json, 'the name is hex-escaped, not dropped' );
+
+		$decoded = json_decode( $json, true );
 		$this->assertSame( 'https://schema.org', $decoded['@context'] );
 		$this->assertCount( 4, $decoded['@graph'] );
+		$this->assertSame( $payload, $decoded['@graph'][3]['name'], 'the name decodes back to exactly what was saved' );
 		$this->assertSame( 'Evil alert(1) & more', $decoded['@graph'][3]['description'] );
 
 		$this->assertSame( '', Schema_Builder::render( array() ) );

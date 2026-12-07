@@ -73,7 +73,7 @@ cart tracking + abandoned-cart recovery (`inc/services/cart/`, table via `stored
 waitlist / back-in-stock, marketing opt-in, custom order statuses (registered on `init` priority 0 —
 early, so WC REST/list queries recognize custom slugs), Elementor widgets (`inc/widgets/`, only when
 Elementor is loaded), third-party integrations (`inc/integrations/`, extend `Base_Integration`,
-register via `Integration_Registry`), and optional modules (`inc/modules/`, via `Module_Loader`).
+register via `Integration_Registry`), and optional modules (`inc/modules/`, plain files required by the bootstrap).
 
 **Schema upgrades:** `StoreDash_Bootstrap::maybe_create_tables()` re-runs `StoreDash_Activator::activate()`
 whenever `storedash_db_schema_version` is behind the hardcoded current version — this handles
@@ -86,11 +86,17 @@ Requests authenticate via a **real WooCommerce consumer key** (`determine_curren
 `class-storedash-auth-handler.php`. `X-StoreDash-Source` is **NOT** used for authorization.
 Outbound/inbound webhooks sign and verify with **constant-time HMAC** (`X-WooDash-Signature`).
 
-Only two intentional **public** (unauthenticated) routes exist: `/ping` (onboarding verification, no
-version exposure — `inc/api/api.php`) and the token + rate-limited `/recover-cart`
-(`inc/services/cart/Cart_Recovery.php`). Do not add unauthenticated privileged routes; do not gate
-authz on a request header. (Both are the only `permission_callback => '__return_true'` routes — grep
-to confirm before adding a third.)
+Only four intentional **public** (unauthenticated) routes exist, each with its own gate:
+- `/ping` — onboarding verification, booleans only, no version exposure (`inc/api/api.php`).
+- `/recover-cart` — cart token + per-IP rate limit (`inc/services/cart/Cart_Recovery.php`).
+- `/credit/claim` — single-use emailed token (hashed, `hash_equals`, expires) + per-IP rate limit
+  (`inc/Credit/Route_Registry.php`). Open issue: the link still acts on a bare GET (audit 2026-12-07 MF-3).
+- `/seo/catalog.txt` — static token, 404 when the SEO module is off or the token is wrong; the data is
+  the public storefront (`inc/Seo/Route_Registry.php`).
+
+Do not add unauthenticated privileged routes; do not gate authz on a request header. These four are
+the only `permission_callback => '__return_true'` routes — `tests/Auth/Public_Routes_Allow_ListTest.php`
+fails when a fifth appears.
 
 ## Backward compatibility (important, non-obvious)
 

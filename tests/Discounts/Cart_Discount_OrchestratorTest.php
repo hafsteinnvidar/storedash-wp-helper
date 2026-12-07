@@ -310,7 +310,7 @@ class Cart_Discount_OrchestratorTest extends TestCase {
 			'savings'    => 100.0,
 			'bogo'       => array( 'buy_quantity' => 2, 'get_quantity' => 1, 'discount_percent' => 100.0, 'free_quantity' => 1 ),
 		);
-		list( $orchestrator, $resolver ) = $this->make(
+		list( $orchestrator, $resolver, $bogo_engine ) = $this->make(
 			array( 101 => $bogo_result )
 		);
 		$cart                = new \Fake_WC_Cart();
@@ -323,6 +323,11 @@ class Cart_Discount_OrchestratorTest extends TestCase {
 
 		// Free line is skipped by resolution (never gets a discount marker).
 		$this->assertArrayNotHasKey( 'storedash_discount_applied', $cart->cart_contents['free1'] );
+		// Only the paid line reaches the resolver. The free line shares p1's
+		// product, so a resolved free line would win the same BOGO rule and be
+		// handed to the BOGO engine as a parent (a free unit earning a free unit).
+		$this->assertSame( array( 'p1' ), array_column( $resolver->calls, 'cart_item_key' ) );
+		$this->assertSame( array( 'p1' ), array_keys( $bogo_engine->applied ) );
 		// clear_cache called exactly once per (non-reentrant) invocation.
 		$this->assertSame( 1, $resolver->clear_calls );
 	}

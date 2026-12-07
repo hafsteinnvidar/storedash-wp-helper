@@ -46,7 +46,8 @@ class StoreDash_API_Smart_Coupons {
 					'email' => array(
 						'required'          => true,
 						'validate_callback' => function ( $value ) {
-							return is_email( $value );
+							// Text only: WordPress's email check fatals on an array value.
+							return is_string( $value ) && is_email( $value );
 						},
 					),
 				),

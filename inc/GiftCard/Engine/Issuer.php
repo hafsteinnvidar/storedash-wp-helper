@@ -6,8 +6,10 @@
  * `woocommerce_payment_complete`, every gift card line gets one card per
  * unit, worth line subtotal ÷ quantity (pre-coupon), idempotent by
  * `issue:{order_item_id}:{unit_index}`. Never on pending / on-hold (bank
- * transfer not yet paid). One `giftcard.issued` webhook per card, carrying the
- * code for delivery to the recipient (or the buyer).
+ * transfer not yet paid), nor on a 'processing' order with no paid date (Cash
+ * on Delivery) — that one mints when it is completed. One `giftcard.issued`
+ * webhook per card, carrying the code for delivery to the recipient (or the
+ * buyer).
  *
  * @package StoreDash\GiftCard\Engine
  * @since   1.24.0
@@ -141,6 +143,11 @@ class Issuer {
 			return 0;
 		}
 		if ( ! self::should_issue( (string) $order->get_status(), (string) $settings['issue_on_status'] ) ) {
+			return 0;
+		}
+		// 'processing' alone is not proof of payment: Cash on Delivery sets it with
+		// no payment, so date_paid stays empty. Such an order mints on 'completed'.
+		if ( 'processing' === (string) $order->get_status() && ! $order->get_date_paid() ) {
 			return 0;
 		}
 

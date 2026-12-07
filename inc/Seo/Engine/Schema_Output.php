@@ -303,8 +303,10 @@ class Schema_Output {
 			}
 		}
 
+		// Password-protected product: no fallback description from its hidden text
+		// (same rule as Head_Renderer); an SEO description the merchant wrote is still used.
 		$short   = (string) $product->get_short_description();
-		$desc    = '' !== $base['meta']['description'] ? $base['meta']['description'] : ( '' !== trim( $short ) ? $short : (string) $product->get_description() );
+		$desc    = '' !== $base['meta']['description'] ? $base['meta']['description'] : ( post_password_required( $id ) ? '' : ( '' !== trim( $short ) ? $short : (string) $product->get_description() ) );
 		$sale_to = '';
 		if ( $product->is_on_sale() && $product->get_date_on_sale_to() ) {
 			$sale_to = $product->get_date_on_sale_to()->date( 'Y-m-d' );
@@ -319,8 +321,8 @@ class Schema_Output {
 			'sku'          => (string) $product->get_sku(),
 			'gtin'         => method_exists( $product, 'get_global_unique_id' ) ? (string) $product->get_global_unique_id() : '',
 			'mpn'          => '',
-			'brand'        => self::first_term_name( $id, Head_Renderer::BRAND_TAXONOMIES ),
-			'category'     => self::first_term_name( $id, array( 'product_cat' ) ),
+			'brand'        => Head_Renderer::first_term_name( $id, Head_Renderer::BRAND_TAXONOMIES ),
+			'category'     => Head_Renderer::first_term_name( $id, array( 'product_cat' ) ),
 			'currency'     => (string) $base['product']['currency'],
 			'price'        => (string) $base['product']['price'],
 			'stock_status' => (string) $base['product']['stock_status'],
@@ -346,7 +348,7 @@ class Schema_Output {
 			$children               = (array) $product->get_visible_children();
 			$out['variation_count'] = count( $children );
 			if ( count( $children ) <= Schema_Builder::MAX_VARIANTS ) {
-				$out['variations'] = $this->variations( $children, $decimals );
+				$out['variations'] = $this->variations( $children, $decimals, $id );
 			} else {
 				$prices = $product->get_variation_prices( true );
 				$list   = isset( $prices['price'] ) && is_array( $prices['price'] ) ? array_map( 'floatval', $prices['price'] ) : array();
@@ -396,13 +398,19 @@ class Schema_Output {
 	/**
 	 * Variation contexts.
 	 *
-	 * @param int[] $ids      Variation IDs.
-	 * @param int   $decimals Price decimals.
+	 * A taxonomy attribute value is a term slug; its name is read from the
+	 * parent's terms (object-term cache, primed by the main query) and only a
+	 * slug the parent does not carry costs a get_term_by() lookup.
+	 *
+	 * @param int[] $ids       Variation IDs.
+	 * @param int   $decimals  Price decimals.
+	 * @param int   $parent_id Parent product ID.
 	 * @return array
 	 */
-	private function variations( array $ids, int $decimals ): array {
+	private function variations( array $ids, int $decimals, int $parent_id ): array {
 		$out   = array();
 		$terms = array();
+		$names = array(); // Taxonomy => [ slug => name ] of the parent's terms.
 		// One query for every variation's post row + meta instead of one per variation (plan §6.5).
 		_prime_post_caches( array_map( 'intval', $ids ), false, true );
 		foreach ( $ids as $vid ) {
@@ -418,9 +426,22 @@ class Schema_Output {
 				}
 				if ( 0 === strpos( (string) $key, 'pa_' ) && taxonomy_exists( (string) $key ) ) {
 					$memo = (string) $key . '|' . $value;
+					if ( ! isset( $names[ $key ] ) ) {
+						$names[ $key ] = array();
+						$parent_terms  = get_the_terms( $parent_id, (string) $key );
+						foreach ( is_array( $parent_terms ) ? $parent_terms : array() as $parent_term ) {
+							if ( is_object( $parent_term ) && isset( $parent_term->slug, $parent_term->name ) ) {
+								$names[ $key ][ (string) $parent_term->slug ] = wp_specialchars_decode( (string) $parent_term->name, ENT_QUOTES );
+							}
+						}
+					}
 					if ( ! isset( $terms[ $memo ] ) ) {
-						$term           = get_term_by( 'slug', $value, (string) $key );
-						$terms[ $memo ] = ( $term && ! is_wp_error( $term ) ) ? wp_specialchars_decode( (string) $term->name, ENT_QUOTES ) : $value;
+						if ( isset( $names[ $key ][ $value ] ) ) {
+							$terms[ $memo ] = $names[ $key ][ $value ];
+						} else {
+							$term           = get_term_by( 'slug', $value, (string) $key );
+							$terms[ $memo ] = ( $term && ! is_wp_error( $term ) ) ? wp_specialchars_decode( (string) $term->name, ENT_QUOTES ) : $value;
+						}
 					}
 					$value = $terms[ $memo ];
 				}
@@ -524,26 +545,6 @@ class Schema_Output {
 			}
 		}
 		return $urls;
-	}
-
-	/**
-	 * First term name in the first taxonomy that has one (term cache primed).
-	 *
-	 * @param int      $post_id    Post ID.
-	 * @param string[] $taxonomies Taxonomies in priority order.
-	 * @return string
-	 */
-	private static function first_term_name( int $post_id, array $taxonomies ): string {
-		foreach ( $taxonomies as $taxonomy ) {
-			if ( ! taxonomy_exists( $taxonomy ) ) {
-				continue;
-			}
-			$terms = get_the_terms( $post_id, $taxonomy );
-			if ( is_array( $terms ) && $terms ) {
-				return wp_specialchars_decode( reset( $terms )->name, ENT_QUOTES );
-			}
-		}
-		return '';
 	}
 
 	/**

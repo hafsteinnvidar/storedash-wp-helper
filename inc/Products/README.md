@@ -84,10 +84,20 @@ no `radio` → 422).
   `Swatch_Rest_Field::guard_request()` validates on `rest_request_before_callbacks` (409 no
   provider, 400 invalid; a batch is rejected whole) and resolves `image_src` → attachment id
   (existing attachment, previous sideload via `_source_url`, else `media_sideload_image`).
+  The resolved attachment must be an image, like `image_id` (else 400
+  `storedash_invalid_swatch_image`). Images sideloaded for a request the guard then rejects
+  are deleted again; attachments it only reused are never touched.
 - **Routes** (`storedash/v1`, `manage_woocommerce`): `GET swatches/status`,
   `POST swatches/provider {provider|null}`, `POST swatches/attributes/{id}/type {type}`.
   Use the type route, not `PUT wc/v3/products/attributes/{id}` — WC validates `type` against
   `product_attributes_type_selector`, which CartFlows only fills on its admin screen.
 - **Store API** product extension `storedash_swatches`:
   `{ "pa_x": { type, terms: { "<slug>": { color?, color2?, image_url? } } } }`, non-select
-  taxonomy attributes only; `[]` when empty (Store API requires an array). Cached per request.
+  taxonomy attributes only. Empty (no provider, or no such attribute on the product) is `{}`,
+  never `[]`: the data callback must return a PHP array (WooCommerce's ExtendSchema throws
+  otherwise) and an empty one would encode as `[]`, so `Store_API_Extension::objectify_empty()`
+  swaps it for `{}` on the finished response (`rest_request_after_callbacks`, `/wc/store/`
+  routes only; single product and product lists). `terms` is always an object, so a `pa_x`
+  whose terms have no swatch data has `terms: {}`. The schema callback returns `array()` (the
+  keys are dynamic taxonomy names), so the Store API schema lists the namespace as a
+  nullable object with no described properties. Cached per request.

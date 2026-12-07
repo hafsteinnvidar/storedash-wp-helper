@@ -79,6 +79,15 @@ class Waitlist_API {
 		// the same payload over the consumer-key auth every other storedash/v1
 		// route uses, so the storefront server (never the browser) submits on
 		// the shopper's behalf.
+		//
+		// The schema keywords on the args below (minimum, maxLength, pattern,
+		// enum) DESCRIBE the payload; WordPress does not enforce them here,
+		// because every arg sets its own sanitize_callback and none validates
+		// against them (the one validate_callback, on customer_email, only
+		// refuses a non-text value). Waitlist_Handler::create_entry() is the validator:
+		// no product / a bad or over-long email → 400, name and phone are cut
+		// to the column width, an unknown language falls back to the site
+		// locale, and `source` is stored as sent (sanitize_key).
 		register_rest_route(
 			self::NAMESPACE,
 			'/waitlist/entries',
@@ -107,6 +116,11 @@ class Waitlist_API {
 						'type'              => 'string',
 						'maxLength'         => 100,
 						'default'           => '',
+						// Type guard only: sanitize_email() fatals on an array
+						// (customer_email[]=x), so that gets a plain 400.
+						'validate_callback' => function ( $value ) {
+							return is_scalar( $value );
+						},
 						'sanitize_callback' => 'sanitize_email',
 					),
 					'customer_name'   => array(

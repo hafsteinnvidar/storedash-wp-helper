@@ -79,26 +79,16 @@ abstract class Abstract_Credit_Controller {
 	}
 
 	/**
-	 * Balance payload for a customer key (shared by /balance and /me).
+	 * Balance payload for a customer key (/credit/balance).
 	 *
 	 * @param string $customer_key Customer key.
 	 * @return array
 	 */
 	protected function balance_payload( string $customer_key ): array {
-		$decimals = wc_get_price_decimals();
-		$summary  = $this->ledger->open_summary( $customer_key ); // One read (CI-24).
-		$expiring = $summary['expiring_next'];
-
-		return array(
-			'enabled'       => Settings::is_enabled(),
-			'email'         => $customer_key,
-			'currency'      => get_woocommerce_currency(),
-			'balance'       => Money::to_decimal_string( $summary['balance'], $decimals ),
-			'expiring_next' => $expiring ? array(
-				'amount' => Money::to_decimal_string( $expiring['amount'], $decimals ),
-				'at'     => Money::to_iso( $expiring['at'] ),
-			) : null,
-			'entries'       => array_map( array( $this, 'format_row' ), $this->ledger->entries( $customer_key, 50 ) ),
+		return $this->build_balance_payload(
+			$customer_key,
+			$this->ledger->open_summary( $customer_key ), // One read (CI-24).
+			$this->ledger->entries( $customer_key, 50 )
 		);
 	}
 
@@ -110,8 +100,23 @@ abstract class Abstract_Credit_Controller {
 	 * @return array
 	 */
 	protected function balance_payload_for_user( int $user_id, string $customer_key ): array {
+		return $this->build_balance_payload(
+			$customer_key,
+			$this->ledger->open_summary_for_user( $user_id ), // One read (CI-24).
+			$this->ledger->entries_for_user( $user_id, 50 )
+		);
+	}
+
+	/**
+	 * The one response shape behind /credit/balance and /credit/me.
+	 *
+	 * @param string $customer_key Customer key (shown as `email`).
+	 * @param array  $summary      Ledger open summary (`balance`, `expiring_next`).
+	 * @param array  $rows         Ledger entries, newest first.
+	 * @return array
+	 */
+	private function build_balance_payload( string $customer_key, array $summary, array $rows ): array {
 		$decimals = wc_get_price_decimals();
-		$summary  = $this->ledger->open_summary_for_user( $user_id ); // One read (CI-24).
 		$expiring = $summary['expiring_next'];
 
 		return array(
@@ -123,7 +128,7 @@ abstract class Abstract_Credit_Controller {
 				'amount' => Money::to_decimal_string( $expiring['amount'], $decimals ),
 				'at'     => Money::to_iso( $expiring['at'] ),
 			) : null,
-			'entries'       => array_map( array( $this, 'format_row' ), $this->ledger->entries_for_user( $user_id, 50 ) ),
+			'entries'       => array_map( array( $this, 'format_row' ), $rows ),
 		);
 	}
 

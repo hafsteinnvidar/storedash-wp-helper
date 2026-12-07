@@ -3,7 +3,7 @@
  * Unit tests for the page-builder compat layer:
  * Display_Price_Scope + Elementor_Widget_Compat + WooLentor_Compat.
  *
- * Locks the Luxa report (2026-11-10): WooLentor's own sale badge computes its
+ * Locks a merchant report (2026-11-10): WooLentor's own sale badge computes its
  * percentage from $product->get_price() / get_regular_price(), so a Storedash
  * discount — which never touches the stored price — rendered as "0%".
  *
@@ -265,7 +265,7 @@ class Display_Price_ScopeTest extends TestCase {
 		$this->assertTrue( $scope->is_open(), 'A stray leave() must not unbalance the next enter().' );
 	}
 
-	// ── The Luxa case ───────────────────────────────────────────────────
+	// ── The reported case ───────────────────────────────────────────────
 
 	public function test_woolentor_badge_reads_zero_percent_outside_a_scope() {
 		$scope   = $this->make_scope( array( $this->discount() ) );
@@ -403,7 +403,7 @@ class Display_Price_ScopeTest extends TestCase {
 			202 => $dear,
 		);
 
-		// Luxa's variable parents carry a regular price of their own.
+		// Some stores' variable parents carry a regular price of their own.
 		$parent                   = new Scoped_Variable_Product( 200 );
 		$parent->scope            = $scope;
 		$parent->regular_price    = '4830';
@@ -464,7 +464,7 @@ class Display_Price_ScopeTest extends TestCase {
 
 	public static function widget_names() {
 		return array(
-			// Luxa's.
+			// From the original report.
 			'universal product'      => array( 'woolentor-universal-product', true ),
 			'product tab'            => array( 'woolentor-product-tab', true ),
 			'product archive'        => array( 'woolentor-product-archive-addons', true ),

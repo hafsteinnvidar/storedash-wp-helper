@@ -26,7 +26,9 @@ if ( ! defined( 'ABSPATH' ) ) {
  * native `/products/batch` endpoint time out on slow hosts:
  *
  *  1. the full product response is never built — every inner request carries
- *     `_fields=id`, so WooCommerce only serialises the id;
+ *     `_fields=id`, so WooCommerce's products controller only serialises the
+ *     id. This holds for products only: the variations controller ignores
+ *     `_fields` and still builds its whole response (which is then discarded);
  *  2. the loop stops when its wall-clock budget is spent and reports which
  *     items it did not reach, so the caller re-sends only those instead of
  *     guessing a chunk size that fits the store.
@@ -295,8 +297,10 @@ class Products_Bulk_Controller {
 
 		$inner = new \WP_REST_Request( 'PUT', $route );
 		$inner->set_url_params( $url_params );
-		// `_fields=id` makes WooCommerce serialise only the id in the response —
-		// the expensive part of a native product write on slow hosts.
+		// `_fields=id` makes WooCommerce's products controller serialise only the
+		// id in the response — the expensive part of a native product write on
+		// slow hosts. The variations controller does not read `_fields`, so a
+		// variation item still pays for its full response.
 		$inner->set_query_params( array( '_fields' => 'id' ) );
 		$inner->set_body_params( array_merge( $item['data'], $url_params ) );
 

@@ -19,7 +19,7 @@ inc/
   admin/           # Admin UI (unified admin + cart settings)
   services/        # Business logic: cart/, waitlist/, optin/, enquiry/, webhooks/, custom order statuses
   integrations/    # Third-party plugin integrations (Base_Integration + registry; posturinn/)
-  modules/         # Module_Loader (currently no registered modules) + headless files loaded via bootstrap require
+  modules/         # Headless checkout + headless account e-mails (plain files, loaded via bootstrap require)
   widgets/         # Elementor widgets (loaded only when Elementor is present)
   Products/        # PSR-4 module
   Carts/           # PSR-4 module
@@ -100,7 +100,7 @@ Sanity check: `GET /wp-json/storedash/v1/ping`, `GET /wp-json/storedash/v1/verif
 ## Feature Modules (PSR-4)
 
 - **Products/** — extends WC native `wc/v3/products` with custom fields; no custom endpoints. Brands, categories, tags and attributes all use native WC endpoints (WC 9.6+ required for brands).
-- **Carts/** — `Carts_Manager` coordinator, `Route_Registry`, `Controllers/` (Recovery, Settings), `Contracts/`, permission handling.
+- **Carts/** — `Carts_Manager` coordinator, `Route_Registry` (routes gated by `StoreDash\Core\Base_Permissions`), `Controllers/` (Settings).
 - **Discounts/** — `Discounts_Manager`, `Route_Registry`, `Controllers/` (Delete, Status, Sync, Toggle),
   `Engine/` (matcher, priority resolver, BOGO + quantity rules, dynamic price display),
   `Sync/` (DB handler + sync manager), `Blocks/` (Store API integration).
@@ -145,10 +145,9 @@ Sanity check: `GET /wp-json/storedash/v1/ping`, `GET /wp-json/storedash/v1/verif
   `StoreDash_Integration_Registry::init()`. Each integration wires its own WP hooks in its
   constructor; the registry exposes no REST routes. Currently: **posturinn/** (Iceland Post —
   `class-posturinn-integration`, `class-posturinn-disable-auto`).
-- **Modules**: `StoreDash_Module_Loader` currently registers **no modules** (the custom-tabs module
-  was removed; see the loader docblock). `modules/headless-checkout.php` and
-  `modules/headless-account-emails.php` are plain `require_once`s from the bootstrap, not
-  Module_Loader-managed.
+- **Modules**: there is no module loader (the no-op `StoreDash_Module_Loader` was removed).
+  `modules/headless-checkout.php` and `modules/headless-account-emails.php` are plain
+  `require_once`s from the bootstrap.
 
 ## Widgets (`widgets/`)
 
@@ -204,5 +203,5 @@ Cart table columns include: `id`, `cart_token`, `customer_id`, `email`, `cart_co
   `api/` + `require_once` in `Bootstrap::include_files()`.
 - **Business logic** → appropriate `services/` subdir (+ include in `Bootstrap`).
 - **Integration** → extend `Base_Integration`, add under `integrations/`, register via `Integration_Registry`.
-- **Optional module** → add under `modules/`, register via `Module_Loader`.
+- **Optional module** → add under `modules/`, `require_once` it from `Bootstrap` (there is no module registry).
 - **Helper** → static on `StoreDash_Helpers`, or global in `utilities/helper-functions.php`.

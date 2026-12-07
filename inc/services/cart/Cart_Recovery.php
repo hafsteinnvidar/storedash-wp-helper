@@ -228,6 +228,15 @@ class Cart_Recovery {
 			}
 		}
 
+		// An already-purchased cart must not be refilled (the Store API path
+		// rejects it too). The recovery email is sent before the purchase, so
+		// its link is still live afterwards: land the shopper on the store and
+		// leave the cart and the conversion record alone.
+		if ( $this->cart_already_purchased( $cart_token ) ) {
+			wp_safe_redirect( $checkout_url );
+			exit;
+		}
+
 		// Start session if needed
 		if ( ! WC()->session->has_session() ) {
 			WC()->session->set_customer_session_cookie( true );
@@ -256,6 +265,59 @@ class Cart_Recovery {
 		// Redirect to checkout
 		wp_safe_redirect( $checkout_url );
 		exit;
+	}
+
+	/**
+	 * Whether the cart behind a recovery link has already been purchased.
+	 *
+	 * Starts from the rule store_api_recover_cart() uses — the local row is
+	 * 'converted' or 'recovered' — and then looks at the order itself, because
+	 * the row turns 'converted' when the order is created, before payment. An
+	 * order that was never paid (still pending, failed, cancelled, or cleaned
+	 * up since) is not a purchase: Storedash has that cart as abandoned and
+	 * this link is how the shopper gets it back.
+	 *
+	 * @param string $cart_token Cart token from the recovery link.
+	 * @return bool
+	 */
+	protected function cart_already_purchased( $cart_token ) {
+		global $wpdb;
+		$table_name = storedash_get_cart_table_name();
+
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name is safe ($wpdb->prefix + constant)
+		$cart = $wpdb->get_row(
+			$wpdb->prepare(
+				"SELECT recovery_status, converted_order_id FROM $table_name WHERE cart_token = %s",
+				$cart_token
+			)
+		);
+
+		if ( ! $cart || ! in_array( $cart->recovery_status, array( 'converted', 'recovered' ), true ) ) {
+			return false;
+		}
+
+		$order = ! empty( $cart->converted_order_id ) ? wc_get_order( (int) $cart->converted_order_id ) : false;
+
+		if ( ! $order instanceof \WC_Order ) {
+			return false;
+		}
+
+		if ( $order->get_date_paid() ) {
+			return true;
+		}
+
+		return ! $order->has_status( array( 'pending', 'failed', 'cancelled', 'checkout-draft', 'trash' ) );
+	}
+
+	/**
+	 * Public entry to cart_already_purchased(), so Cart_Tracking decides
+	 * "this cart's token is finished" by the same rule the recovery link uses.
+	 *
+	 * @param string $cart_token Cart token.
+	 * @return bool
+	 */
+	public function is_cart_purchased( $cart_token ) {
+		return $this->cart_already_purchased( $cart_token );
 	}
 
 	/**
@@ -530,7 +592,7 @@ class Cart_Recovery {
 		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Public cart recovery URL from email link
 		if ( Cart_Data::cart_is_pending_recovery() && ! empty( $_REQUEST['coupon'] ) ) {
 			// phpcs:ignore WordPress.Security.NonceVerification.Recommended,WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Public cart recovery URL from email link; coupon is unslashed and sanitized via wc_clean(), but the intervening rawurldecode() hides the sanitizer from the sniff.
-			$coupon_code = isset( $_REQUEST['coupon'] ) ? wc_clean( rawurldecode( wp_unslash( $_REQUEST['coupon'] ) ) ) : '';
+			$coupon_code = ( isset( $_REQUEST['coupon'] ) && is_string( $_REQUEST['coupon'] ) ) ? wc_clean( rawurldecode( wp_unslash( $_REQUEST['coupon'] ) ) ) : '';
 
 			if ( $coupon_code && WC()->cart && ! WC()->cart->has_discount( $coupon_code ) ) {
 				WC()->cart->calculate_totals();

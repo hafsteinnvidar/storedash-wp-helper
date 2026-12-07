@@ -70,7 +70,7 @@ class Gift_Card_Manager {
 	public function init(): void {
 		add_action( 'rest_api_init', array( $this, 'register_routes' ) );
 
-		// Product rules (flag, virtual / tax-free, coupon exclusion) and
+		// Product rules (flag, virtual / tax-free; WC coupons apply) and
 		// recipient fields run everywhere products and carts are touched.
 		( new Gift_Card_Product() )->register_hooks();
 		( new Recipient_Fields() )->register_hooks();

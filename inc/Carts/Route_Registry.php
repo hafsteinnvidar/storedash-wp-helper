@@ -64,15 +64,16 @@ class Route_Registry {
 	 * Register all routes.
 	 *
 	 * @since 2.0.0
-	 * @param array $namespaces Array of namespaces to register routes under (defaults to both legacy and modern).
+	 * @param array|string|null $namespaces Namespace(s) to register routes under. Defaults to `storedash/v1`,
+	 *                                      the only namespace this plugin registers (the legacy one was removed).
 	 */
 	public function register_routes( $namespaces = null ) {
-		// Default to both namespaces if not specified
+		// Default to the single storedash/v1 namespace if not specified
 		if ( $namespaces === null ) {
 			$namespaces = array( 'storedash/v1' );
 		}
 
-		// Support single namespace for backward compatibility
+		// Accept a single namespace string as well as an array
 		if ( ! is_array( $namespaces ) ) {
 			$namespaces = array( $namespaces );
 		}

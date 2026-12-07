@@ -382,6 +382,29 @@ class Bot_Crawl_Logger {
 	}
 
 	/**
+	 * Pure: make a request path relative to the store URL's own path, so the
+	 * receiver's `store_url + path` is the URL that was crawled. No-op on a
+	 * root install ('' or '/'); a path outside the directory is left as is.
+	 *
+	 * @param string $path      path_from_uri().
+	 * @param string $base_path Path part of get_site_url() ('' or '/shop').
+	 * @return string
+	 */
+	public static function strip_base_path( string $path, string $base_path ): string {
+		$base_path = rtrim( $base_path, '/' );
+		if ( '' === $base_path ) {
+			return $path;
+		}
+		if ( $path === $base_path ) {
+			return '/';
+		}
+		if ( 0 === strpos( $path, $base_path . '/' ) ) {
+			return (string) substr( $path, strlen( $base_path ) );
+		}
+		return $path;
+	}
+
+	/**
 	 * Transient key.
 	 *
 	 * @param string $date 'Y-m-d' UTC.
@@ -430,7 +453,9 @@ class Bot_Crawl_Logger {
 	public function record( string $bot, string $uri, int $product_id, string $date = '' ): array {
 		$date = '' !== $date ? $date : gmdate( 'Y-m-d' );
 		$hits = call_user_func( $this->store, 'get' );
-		$hits = self::add_hit( is_array( $hits ) ? $hits : array(), self::key( $date, $bot, self::path_from_uri( $uri ) ), $product_id );
+		// Sub-directory install: flush sends get_site_url() as `store_url`, so drop its path here.
+		$path = self::strip_base_path( self::path_from_uri( $uri ), (string) wp_parse_url( (string) get_site_url(), PHP_URL_PATH ) );
+		$hits = self::add_hit( is_array( $hits ) ? $hits : array(), self::key( $date, $bot, $path ), $product_id );
 		call_user_func( $this->store, 'set', $hits );
 		return $hits;
 	}

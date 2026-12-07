@@ -33,6 +33,8 @@ use WC_Product;
  */
 class Discount_Priority_Resolver {
 
+	use Trait_Sale_Check;
+
 	/**
 	 * DB handler instance.
 	 *
@@ -50,10 +52,10 @@ class Discount_Priority_Resolver {
 	protected $matcher;
 
 	/**
-	 * Per-request cache of computed ceilings, keyed by product ID.
+	 * Per-request cache of computed ceilings, keyed "context:product_id".
 	 *
 	 * @since 3.1.0
-	 * @var array<int,int>
+	 * @var array<string,int>
 	 */
 	protected $ceiling_cache = array();
 
@@ -87,20 +89,30 @@ class Discount_Priority_Resolver {
 	 * which means "no suppression" — behaviour is then identical to a build
 	 * without this option.
 	 *
+	 * The cart gates (cart total / quantity / applied coupon) are judged ONLY
+	 * in 'cart' context. WooCommerce creates a cart object on every frontend
+	 * request, so on a product page the "cart" is the shopper's current — often
+	 * empty — cart: letting it drop a flagged rule's ceiling made the catalog
+	 * show a lower-priority rule's price that the cart then refused once the
+	 * item was added and the flagged rule qualified. On display surfaces the
+	 * ceiling is structural, so the catalog never shows less than the cart
+	 * charges.
+	 *
 	 * @since 3.1.0
 	 *
 	 * @param WC_Product $product Product object.
+	 * @param string     $context 'display' (catalog, default) or 'cart'.
 	 * @return int Ceiling priority number (PHP_INT_MAX = no ceiling).
 	 */
-	public function get_priority_ceiling( $product ) {
+	public function get_priority_ceiling( $product, $context = 'display' ) {
 		if ( ! $product instanceof WC_Product ) {
 			return PHP_INT_MAX;
 		}
 
-		$product_id = $product->get_id();
+		$cache_key = ( 'cart' === $context ? 'cart' : 'display' ) . ':' . $product->get_id();
 
-		if ( array_key_exists( $product_id, $this->ceiling_cache ) ) {
-			return $this->ceiling_cache[ $product_id ];
+		if ( array_key_exists( $cache_key, $this->ceiling_cache ) ) {
+			return $this->ceiling_cache[ $cache_key ];
 		}
 
 		$ceiling   = PHP_INT_MAX;
@@ -125,8 +137,9 @@ class Discount_Priority_Resolver {
 			// ceiling still kills the lower-priority winner, so the customer pays
 			// full price. The shared Discount_Matcher deliberately omits these cart
 			// conditions (it runs at display time with no cart), so the check lives
-			// here, cart-presence-guarded — see eligible_at_cart_calc().
-			if ( ! $this->eligible_at_cart_calc( $discount ) ) {
+			// here — cart context only, cart-presence-guarded: see
+			// eligible_at_cart_calc().
+			if ( 'cart' === $context && ! $this->eligible_at_cart_calc( $discount ) ) {
 				continue;
 			}
 
@@ -136,7 +149,7 @@ class Discount_Priority_Resolver {
 			}
 		}
 
-		$this->ceiling_cache[ $product_id ] = $ceiling;
+		$this->ceiling_cache[ $cache_key ] = $ceiling;
 		return $ceiling;
 	}
 
@@ -146,12 +159,11 @@ class Discount_Priority_Resolver {
 	 * Mirrors the cart branch of Discount_Resolver::is_eligible (min/max_cart_total
 	 * and min/max_quantity via cart_conditions_met, plus disable_with_coupons), so
 	 * the ceiling the resolver raises agrees with what the apply-time gate lets
-	 * through. It is CART-PRESENCE-GUARDED: when there is no cart (product-display /
-	 * REST / feed time) the conditions are not-evaluable and treated as MET —
-	 * exactly like Discount_Resolver, which only enforces them for the 'cart'
-	 * context with a live cart. This keeps the computed ceiling (and therefore
-	 * display pricing) byte-for-byte unchanged whenever no cart exists; the gate can
-	 * only ever REDUCE suppression, and only at cart-calc time.
+	 * through. Only called for the 'cart' context (get_priority_ceiling), and
+	 * CART-PRESENCE-GUARDED on top: when there is no cart the conditions are
+	 * not-evaluable and treated as MET — exactly like Discount_Resolver, which only
+	 * enforces them for the 'cart' context with a live cart. The gate can only ever
+	 * REDUCE suppression, and only at cart-calc time.
 	 *
 	 * @since 3.1.0
 	 *
@@ -159,7 +171,7 @@ class Discount_Priority_Resolver {
 	 * @return bool True if the discount is eligible or the conditions are not evaluable.
 	 */
 	protected function eligible_at_cart_calc( $discount ) {
-		// No cart → not evaluable → treat as eligible (display-time invariance).
+		// No cart → not evaluable → treat as eligible.
 		if ( ! function_exists( 'WC' ) || ! WC()->cart ) {
 			return true;
 		}
@@ -244,8 +256,9 @@ class Discount_Priority_Resolver {
 	 * Pre-discount cart subtotal, derived from cart contents.
 	 *
 	 * Mirrors Discount_Resolver::cart_base_subtotal: each paid line counts at the
-	 * shopper-facing base price (sale price when set, else regular price); BOGO
-	 * free-item lines are outputs of discount application and are excluded.
+	 * shopper-facing base price (sale price while the sale is live, else regular
+	 * price); BOGO free-item lines are outputs of discount application and are
+	 * excluded.
 	 *
 	 * @since 3.1.0
 	 *
@@ -265,8 +278,8 @@ class Discount_Priority_Resolver {
 				continue;
 			}
 
-			$sale = (string) $line_product->get_sale_price();
-			$base = ( '' !== $sale && (float) $sale > 0 ) ? (float) $sale : (float) $line_product->get_regular_price();
+			$sale = $this->active_sale_price( $line_product );
+			$base = ( $sale > 0 ) ? $sale : (float) $line_product->get_regular_price();
 			if ( $base <= 0 ) {
 				$base = (float) $line_product->get_price();
 			}

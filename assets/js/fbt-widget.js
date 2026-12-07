@@ -12,8 +12,12 @@
  * active and both scripts load on a page, whichever runs first owns the
  * container and the second is a no-op — never a double-binding.
  *
- * Price formatting mirrors the essentials widget: WooCommerce's accounting.js
- * + woocommerce_price_format when present, a manual fallback otherwise.
+ * Price formatting: the server is the source of truth. FBT_Placement localizes
+ * WooCommerce's real format as `storedashFbt.price` (decimals, separators,
+ * symbol, symbol position), so recomputed totals read exactly like the
+ * wc_price() output they replace. The essentials-style global
+ * (accounting.js + woocommerce_price_format) is only a fallback for a page
+ * that carries no `price` data.
  */
 
 (function () {
@@ -21,10 +25,21 @@
 
 	var config = window.storedashFbt || {};
 
-	function formatPrice(amount) {
-		var fmt = typeof woocommerce_price_format !== 'undefined' ? woocommerce_price_format : null;
+	/**
+	 * Round to `precision` decimals the way PHP's number_format() does (half
+	 * up on the decimal value), e.g. 1.005 -> "1.01" where toFixed gives "1.00".
+	 */
+	function toFixedHalfUp(amount, precision) {
+		var rounded = Number(Math.round(Number(amount + 'e' + precision)) + 'e-' + precision);
 
-		if (typeof accounting !== 'undefined' && fmt) {
+		return (isFinite(rounded) ? rounded : amount).toFixed(precision);
+	}
+
+	function formatPrice(amount) {
+		var own = config.price || null;
+		var fmt = own || (typeof woocommerce_price_format !== 'undefined' ? woocommerce_price_format : null);
+
+		if (!own && typeof accounting !== 'undefined' && fmt) {
 			try {
 				return accounting.formatMoney(amount, {
 					symbol: fmt.currency_symbol || '',
@@ -38,14 +53,27 @@
 			}
 		}
 
-		var precision = fmt && fmt.decimals !== undefined ? parseInt(fmt.decimals, 10) : 0;
-		var thousandSep = (fmt && fmt.thousand_separator) || ',';
+		var precision = fmt && fmt.decimals !== undefined ? parseInt(fmt.decimals, 10) || 0 : 0;
+		// An empty thousand separator is a real store setting: keep it empty.
+		var thousandSep = fmt && typeof fmt.thousand_separator === 'string' ? fmt.thousand_separator : ',';
+		var decimalSep = (fmt && fmt.decimal_separator) || '.';
 		var symbol = (fmt && fmt.currency_symbol) || '';
 		var pattern = (fmt && fmt.price_format) || '%v %s';
 
-		var formatted = amount.toFixed(precision).replace(/\B(?=(\d{3})+(?!\d))/g, thousandSep);
+		var parts = toFixedHalfUp(amount, precision).split('.');
+		parts[0] = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, thousandSep);
+		var formatted = parts.length > 1 ? parts[0] + decimalSep + parts[1] : parts[0];
 
-		return pattern.replace('%v', formatted).replace('%s', symbol).trim();
+		// Function replacers: a "$" in the symbol must never be read as a
+		// replacement pattern.
+		return pattern
+			.replace('%v', function () {
+				return formatted;
+			})
+			.replace('%s', function () {
+				return symbol;
+			})
+			.trim();
 	}
 
 	function FBTWidget(element) {
@@ -53,13 +81,35 @@
 
 		this.element = element;
 		this.productId = parseInt(element.dataset.productId, 10) || 0;
+		this.productType = element.dataset.productType || '';
 		this.discount = parseFloat(element.dataset.discount) || 0;
 
 		element._fbtWidgetInstance = this;
 
 		this.bindEvents();
-		this.updateTotal();
+
+		// The server already rendered the totals with wc_price() for the
+		// checkboxes as it printed them. Only recompute when the browser
+		// restored a different selection (reload, back/forward).
+		if (!this.isServerSelection()) {
+			this.updateTotal();
+		}
 	}
+
+	/**
+	 * Whether every checkbox still has the state the server rendered it with.
+	 */
+	FBTWidget.prototype.isServerSelection = function () {
+		var checkboxes = this.element.querySelectorAll('.storedash-fbt-checkbox');
+
+		for (var i = 0; i < checkboxes.length; i++) {
+			if (checkboxes[i].checked !== checkboxes[i].defaultChecked) {
+				return false;
+			}
+		}
+
+		return true;
+	};
 
 	FBTWidget.prototype.bindEvents = function () {
 		var self = this;
@@ -109,6 +159,45 @@
 		return this.discount;
 	};
 
+	/**
+	 * A variable main product can only be added as one of its variations.
+	 */
+	FBTWidget.prototype.isVariableProduct = function () {
+		return this.productType === 'variable' || this.productType === 'variable-subscription';
+	};
+
+	/**
+	 * The variation the shopper chose in the product's own WooCommerce
+	 * variations form, as { id, attributes } — or null when none is chosen
+	 * (or the page has no such form). Read at click time from the fields
+	 * WooCommerce itself submits: `variation_id` and every `attribute_*`.
+	 */
+	FBTWidget.prototype.getChosenVariation = function () {
+		var forms = document.querySelectorAll('form.variations_form');
+
+		for (var i = 0; i < forms.length; i++) {
+			var form = forms[i];
+			if (parseInt(form.getAttribute('data-product_id'), 10) !== this.productId) continue;
+
+			var idInput = form.querySelector('input[name="variation_id"]');
+			var variationId = idInput ? parseInt(idInput.value, 10) || 0 : 0;
+			if (variationId <= 0) continue;
+
+			var attributes = {};
+			var fields = form.querySelectorAll('[name^="attribute_"]');
+			for (var j = 0; j < fields.length; j++) {
+				var field = fields[j];
+				// Swatch plugins use radios: only the picked one counts.
+				if ((field.type === 'radio' || field.type === 'checkbox') && !field.checked) continue;
+				attributes[field.name] = field.value;
+			}
+
+			return { id: variationId, attributes: attributes };
+		}
+
+		return null;
+	};
+
 	FBTWidget.prototype.updateTotal = function () {
 		var itemsTotalEl = this.element.querySelector('.storedash-fbt-items-total');
 		var grandTotalEl = this.element.querySelector('.storedash-fbt-total-price');
@@ -133,8 +222,14 @@
 
 		if (itemsTotalEl) {
 			if (this.discount > 0 && hasItems) {
-				itemsTotalEl.innerHTML =
-					'<del>' + formatPrice(itemsTotal) + '</del> ' + formatPrice(itemsDiscounted);
+				// DOM nodes, not innerHTML: the formatted price carries the
+				// store's currency symbol and must only ever be text.
+				var original = document.createElement('del');
+				original.textContent = formatPrice(itemsTotal);
+
+				itemsTotalEl.textContent = '';
+				itemsTotalEl.appendChild(original);
+				itemsTotalEl.appendChild(document.createTextNode(' ' + formatPrice(itemsDiscounted)));
 			} else {
 				itemsTotalEl.textContent = formatPrice(itemsTotal);
 			}
@@ -159,6 +254,20 @@
 			return { id: item.productId, qty: item.quantity };
 		});
 
+		// Variable main product: without a chosen variation there is nothing
+		// valid to add — say so instead of sending the bare parent id.
+		var variation = null;
+		if (this.isVariableProduct()) {
+			variation = this.getChosenVariation();
+			if (!variation) {
+				var chooseOptions =
+					(config.strings && config.strings.choose_options) ||
+					'Please choose product options before adding to cart.';
+				this.showMessage(messageEl, chooseOptions, false);
+				return;
+			}
+		}
+
 		button.disabled = true;
 		button.textContent = button.dataset.addingLabel || button.dataset.label || '…';
 		if (messageEl) messageEl.style.display = 'none';
@@ -167,6 +276,10 @@
 		body.set('action', 'storedash_fbt_add_bundle');
 		body.set('nonce', config.nonce || '');
 		body.set('product_id', String(this.productId));
+		if (variation) {
+			body.set('variation_id', String(variation.id));
+			body.set('variation', JSON.stringify(variation.attributes));
+		}
 		body.set('items', JSON.stringify(items));
 
 		var ajaxUrl = config.ajax_url || '/wp-admin/admin-ajax.php';
@@ -208,7 +321,18 @@
 					throw new Error((json && json.data && json.data.message) || '');
 				}
 
-				self.showMessage(messageEl, messageEl ? messageEl.dataset.addedMessage : '', true);
+				// The main product is in the cart, but the cart refused some
+				// ticked extras (sold out meanwhile, a store rule…): say so
+				// instead of "Added to cart".
+				var failed = json.data && json.data.failed;
+				if (failed && failed.length) {
+					var partial =
+						(config.strings && config.strings.partial) ||
+						'Some items could not be added to your cart.';
+					self.showMessage(messageEl, partial, false);
+				} else {
+					self.showMessage(messageEl, messageEl ? messageEl.dataset.addedMessage : '', true);
+				}
 
 				// Let the theme refresh mini-cart fragments where it can.
 				if (window.jQuery) {

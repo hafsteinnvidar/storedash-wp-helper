@@ -81,6 +81,32 @@ class Swatch_Rest_FieldTest extends TestCase {
 		);
 	}
 
+	/**
+	 * Field wired to the real image_src resolution (media-library doubles in
+	 * swatch-stubs.php); an attachment counts as an image by its extension.
+	 */
+	private function library_field(): Swatch_Test_Guarded_Field {
+		return new Swatch_Test_Guarded_Field(
+			Swatch_Test_Fixtures::resolver( true, false ),
+			null,
+			static function ( int $id ) {
+				$url = $GLOBALS['__swatch_attachments'][ $id ] ?? '';
+				return 1 === preg_match( '/\.(png|jpe?g|gif|webp)$/', $url );
+			}
+		);
+	}
+
+	private static function batch( array $update ): Swatch_Test_Request {
+		return new Swatch_Test_Request( 'POST', '/wc/v3/products/attributes/2/terms/batch', array( 'update' => $update ) );
+	}
+
+	private static function swatch_item( int $id, array $swatch ): array {
+		return array(
+			'id'                     => $id,
+			Swatch_Rest_Field::FIELD => $swatch,
+		);
+	}
+
 	private static function term( int $id ): object {
 		return (object) array( 'term_id' => $id );
 	}
@@ -249,6 +275,33 @@ class Swatch_Rest_FieldTest extends TestCase {
 
 		$this->assertInstanceOf( WP_Error::class, $result );
 		$this->assertSame( 'storedash_swatch_image_sideload_failed', $result->get_error_code() );
+		$this->assertSame( array(), $GLOBALS['__swatch_meta_log'] );
+	}
+
+	public function test_put_image_src_resolving_to_a_non_image_attachment_is_rejected(): void {
+		// The resolver finds attachment 5 (say, a PDF in the media library); the
+		// attachment check only knows 55 and 77 as images.
+		$field = new Swatch_Test_Guarded_Field(
+			Swatch_Test_Fixtures::resolver( true, false ),
+			static function ( string $url ) {
+				return 5;
+			},
+			static function ( int $id ) {
+				return in_array( $id, array( 55, 77 ), true );
+			}
+		);
+
+		$result = $field->update_value(
+			array(
+				'color'     => '#111111',
+				'image_src' => 'https://shop.example/wp-content/uploads/manual.pdf',
+			),
+			self::term( 7 )
+		);
+
+		$this->assertInstanceOf( WP_Error::class, $result );
+		$this->assertSame( 'storedash_invalid_swatch_image', $result->get_error_code() );
+		$this->assertSame( 400, $result->get_error_data()['status'] );
 		$this->assertSame( array(), $GLOBALS['__swatch_meta_log'] );
 	}
 
@@ -433,5 +486,208 @@ class Swatch_Rest_FieldTest extends TestCase {
 	public function test_guard_covers_term_create(): void {
 		$request = new Swatch_Test_Request( 'POST', '/wc/v3/products/attributes/2/terms', array( 'name' => 'Teal', Swatch_Rest_Field::FIELD => array( 'color' => 'teal' ) ) );
 		$this->assertSame( 'storedash_invalid_swatch_color', $this->field( true, false )->guard_request( null, array(), $request )->get_error_code() );
+	}
+
+	// ---- guard_request + image sideloads (a rejected request keeps no new media) ----
+
+	public function test_guard_batch_rejected_by_a_later_failed_download_removes_the_earlier_sideload(): void {
+		$GLOBALS['__swatch_sideload_failures'][] = 'https://cdn.example/missing.png';
+		$library = $GLOBALS['__swatch_attachments'];
+		$update  = array(
+			self::swatch_item( 7, array( 'image_src' => 'https://cdn.example/blue.png' ) ),
+			self::swatch_item( 8, array( 'image_src' => 'https://cdn.example/missing.png' ) ),
+		);
+		$request = self::batch( $update );
+
+		$result = $this->library_field()->guard_request( null, array(), $request );
+
+		$this->assertSame( 'storedash_swatch_image_sideload_failed', $result->get_error_code() );
+		$this->assertSame( 400, $result->get_error_data()['status'] );
+		$this->assertSame(
+			array(
+				'action' => 'update',
+				'index'  => 1,
+				'id'     => 8,
+			),
+			$result->get_error_data()['item']
+		);
+		$this->assertSame( array( array( 'https://cdn.example/blue.png', 1001 ) ), $GLOBALS['__swatch_sideloads'] );
+		$this->assertSame( array( array( 1001, true ) ), $GLOBALS['__swatch_deleted_attachments'] );
+		$this->assertSame( $library, $GLOBALS['__swatch_attachments'] );
+		$this->assertSame( $update, $request->params['update'] );
+	}
+
+	public function test_guard_batch_rejected_by_a_later_invalid_swatch_removes_the_earlier_sideload(): void {
+		$library = $GLOBALS['__swatch_attachments'];
+		$request = self::batch(
+			array(
+				self::swatch_item( 7, array( 'image_src' => 'https://cdn.example/blue.png' ) ),
+				self::swatch_item( 8, array( 'image_src' => 'https://cdn.example/green.png' ) ),
+				self::swatch_item( 9, array( 'color' => 'red' ) ),
+			)
+		);
+
+		$result = $this->library_field()->guard_request( null, array(), $request );
+
+		$this->assertSame( 'storedash_invalid_swatch_color', $result->get_error_code() );
+		$this->assertSame( 2, $result->get_error_data()['item']['index'] );
+		$this->assertSame(
+			array(
+				array( 1001, true ),
+				array( 1002, true ),
+			),
+			$GLOBALS['__swatch_deleted_attachments']
+		);
+		$this->assertSame( $library, $GLOBALS['__swatch_attachments'] );
+	}
+
+	public function test_guard_batch_rejection_never_deletes_attachments_it_reused(): void {
+		// 55 is in the library (setUp); 60 was sideloaded from this URL by an earlier request.
+		$GLOBALS['__swatch_attachments'][60]                               = 'https://shop.example/wp-content/uploads/earlier.png';
+		$GLOBALS['__swatch_source_urls']['https://cdn.example/earlier.png'] = 60;
+		$library = $GLOBALS['__swatch_attachments'];
+		$request = self::batch(
+			array(
+				self::swatch_item( 7, array( 'image_src' => 'https://shop.example/wp-content/uploads/red.png' ) ),
+				self::swatch_item( 8, array( 'image_src' => 'https://shop.example/wp-content/uploads/red-150x150.png' ) ),
+				self::swatch_item( 9, array( 'image_src' => 'https://cdn.example/earlier.png' ) ),
+				self::swatch_item( 10, array( 'image_src' => 'https://cdn.example/new.png' ) ),
+				self::swatch_item( 11, array( 'image_id' => 999 ) ),
+			)
+		);
+
+		$result = $this->library_field()->guard_request( null, array(), $request );
+
+		$this->assertSame( 'storedash_invalid_swatch_image', $result->get_error_code() );
+		// Only the attachment this request created is removed.
+		$this->assertSame( array( array( 1001, true ) ), $GLOBALS['__swatch_deleted_attachments'] );
+		$this->assertSame( $library, $GLOBALS['__swatch_attachments'] );
+	}
+
+	public function test_guard_accepted_batch_keeps_its_sideloads_and_reuses_attachments(): void {
+		$GLOBALS['__swatch_attachments'][60]                               = 'https://shop.example/wp-content/uploads/earlier.png';
+		$GLOBALS['__swatch_source_urls']['https://cdn.example/earlier.png'] = 60;
+		$request = self::batch(
+			array(
+				self::swatch_item( 7, array( 'image_src' => 'https://cdn.example/blue.png' ) ),
+				self::swatch_item( 8, array( 'image_src' => 'https://cdn.example/blue.png' ) ),
+				self::swatch_item( 9, array( 'image_src' => 'https://shop.example/wp-content/uploads/red.png' ) ),
+				self::swatch_item( 10, array( 'image_src' => 'https://shop.example/wp-content/uploads/red-150x150.png' ) ),
+				self::swatch_item( 11, array( 'image_src' => 'https://cdn.example/earlier.png' ) ),
+				self::swatch_item( 12, array( 'color' => '#00ff00', 'image_src' => 'https://cdn.example/green.png' ) ),
+			)
+		);
+
+		$this->assertNull( $this->library_field()->guard_request( null, array(), $request ) );
+
+		$this->assertSame(
+			array(
+				self::swatch_item( 7, array( 'image_id' => 1001 ) ),
+				self::swatch_item( 8, array( 'image_id' => 1001 ) ),
+				self::swatch_item( 9, array( 'image_id' => 55 ) ),
+				self::swatch_item( 10, array( 'image_id' => 55 ) ),
+				self::swatch_item( 11, array( 'image_id' => 60 ) ),
+				self::swatch_item( 12, array( 'color' => '#00ff00', 'image_id' => 1002 ) ),
+			),
+			$request->params['update']
+		);
+		$this->assertSame(
+			array(
+				array( 'https://cdn.example/blue.png', 1001 ),
+				array( 'https://cdn.example/green.png', 1002 ),
+			),
+			$GLOBALS['__swatch_sideloads']
+		);
+		$this->assertSame( array(), $GLOBALS['__swatch_deleted_attachments'] );
+		$this->assertSame( array( 55, 60, 1001, 1002 ), array_keys( $GLOBALS['__swatch_attachments'] ) );
+		$this->assertSame( array(), $GLOBALS['__swatch_meta_log'] );
+	}
+
+	public function test_guard_rejection_leaves_sideloads_of_earlier_accepted_writes_alone(): void {
+		$field = $this->library_field();
+
+		// An accepted batch, then a direct field write: both keep their images.
+		$this->assertNull( $field->guard_request( null, array(), self::batch( array( self::swatch_item( 7, array( 'image_src' => 'https://cdn.example/blue.png' ) ) ) ) ) );
+		$this->assertTrue( $field->update_value( array( 'image_src' => 'https://cdn.example/green.png' ), self::term( 8 ) ) );
+		$this->assertSame( array( 55, 1001, 1002 ), array_keys( $GLOBALS['__swatch_attachments'] ) );
+
+		$GLOBALS['__swatch_sideload_failures'][] = 'https://cdn.example/missing.png';
+		$rejected = self::batch(
+			array(
+				self::swatch_item( 9, array( 'image_src' => 'https://cdn.example/pink.png' ) ),
+				self::swatch_item( 10, array( 'image_src' => 'https://cdn.example/missing.png' ) ),
+			)
+		);
+		$this->assertSame( 'storedash_swatch_image_sideload_failed', $field->guard_request( null, array(), $rejected )->get_error_code() );
+
+		$this->assertSame( array( array( 1003, true ) ), $GLOBALS['__swatch_deleted_attachments'] );
+		$this->assertSame( array( 55, 1001, 1002 ), array_keys( $GLOBALS['__swatch_attachments'] ) );
+	}
+
+	public function test_guard_single_put_failed_download_deletes_nothing(): void {
+		$GLOBALS['__swatch_sideload_failures'][] = 'https://cdn.example/missing.png';
+		$request = new Swatch_Test_Request( 'PUT', '/wc/v3/products/attributes/2/terms/7', array( Swatch_Rest_Field::FIELD => array( 'image_src' => 'https://cdn.example/missing.png' ) ) );
+
+		$result = $this->library_field()->guard_request( null, array(), $request );
+
+		$this->assertSame( 'storedash_swatch_image_sideload_failed', $result->get_error_code() );
+		$this->assertSame( 'Could not download the swatch image: Not Found', $result->get_error_message() );
+		$this->assertSame( array(), $GLOBALS['__swatch_deleted_attachments'] );
+		$this->assertSame( array( 55 ), array_keys( $GLOBALS['__swatch_attachments'] ) );
+	}
+
+	// ---- guard_request + image_src that is not an image ----
+
+	public function test_guard_single_put_image_src_of_a_non_image_attachment_is_400(): void {
+		$GLOBALS['__swatch_attachments'][5] = 'https://shop.example/wp-content/uploads/manual.pdf';
+		$payload = array(
+			'color'     => '#111111',
+			'image_src' => 'https://shop.example/wp-content/uploads/manual.pdf',
+		);
+		$request = new Swatch_Test_Request( 'PUT', '/wc/v3/products/attributes/2/terms/7', array( Swatch_Rest_Field::FIELD => $payload ) );
+
+		$result = $this->library_field()->guard_request( null, array(), $request );
+
+		$this->assertInstanceOf( WP_Error::class, $result );
+		$this->assertSame( 'storedash_invalid_swatch_image', $result->get_error_code() );
+		$this->assertSame( 400, $result->get_error_data()['status'] );
+		// The request is not rewritten and the library file is left alone.
+		$this->assertSame( $payload, $request->params[ Swatch_Rest_Field::FIELD ] );
+		$this->assertSame( array(), $GLOBALS['__swatch_deleted_attachments'] );
+		$this->assertSame( array( 55, 5 ), array_keys( $GLOBALS['__swatch_attachments'] ) );
+	}
+
+	public function test_guard_batch_image_src_of_a_non_image_attachment_rejects_the_batch(): void {
+		$GLOBALS['__swatch_attachments'][5] = 'https://shop.example/wp-content/uploads/manual.pdf';
+		$request = self::batch(
+			array(
+				self::swatch_item( 7, array( 'image_src' => 'https://cdn.example/blue.png' ) ),
+				self::swatch_item( 8, array( 'image_src' => 'https://shop.example/wp-content/uploads/manual.pdf' ) ),
+			)
+		);
+
+		$result = $this->library_field()->guard_request( null, array(), $request );
+
+		$this->assertInstanceOf( WP_Error::class, $result );
+		$this->assertSame( 'storedash_invalid_swatch_image', $result->get_error_code() );
+		$this->assertSame( 400, $result->get_error_data()['status'] );
+		$this->assertSame(
+			array(
+				'action' => 'update',
+				'index'  => 1,
+				'id'     => 8,
+			),
+			$result->get_error_data()['item']
+		);
+		// The image sideloaded for item 0 goes; the PDF stays.
+		$this->assertSame( array( array( 1001, true ) ), $GLOBALS['__swatch_deleted_attachments'] );
+		$this->assertSame( array( 55, 5 ), array_keys( $GLOBALS['__swatch_attachments'] ) );
+	}
+
+	public function test_guard_image_src_of_an_image_attachment_still_passes(): void {
+		$request = new Swatch_Test_Request( 'PUT', '/wc/v3/products/attributes/2/terms/7', array( Swatch_Rest_Field::FIELD => array( 'image_src' => 'https://shop.example/wp-content/uploads/red.png' ) ) );
+
+		$this->assertNull( $this->library_field()->guard_request( null, array(), $request ) );
+		$this->assertSame( array( 'image_id' => 55 ), $request->params[ Swatch_Rest_Field::FIELD ] );
 	}
 }

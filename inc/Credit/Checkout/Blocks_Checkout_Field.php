@@ -94,13 +94,18 @@ class Blocks_Checkout_Field {
 		}
 
 		try {
+			// The Checkout block prints the label as plain text, so the entities
+			// wc_price() emits (`&nbsp;`, `&#36;`, `&euro;`) are decoded here; the
+			// second strip keeps anything an entity encoded from coming back as markup.
+			$available = wp_strip_all_tags( html_entity_decode( wp_strip_all_tags( wc_price( $balance ) ), ENT_QUOTES, 'UTF-8' ) );
+
 			woocommerce_register_additional_checkout_field(
 				array(
 					'id'       => self::FIELD_ID,
 					'label'    => sprintf(
 						/* translators: %s: formatted balance */
 						__( 'Use my rewards credit (available: %s)', 'storedash' ),
-						wp_strip_all_tags( wc_price( $balance ) )
+						$available
 					),
 					'location' => 'order',
 					'type'     => 'checkbox',

@@ -7,6 +7,11 @@
  * payload normalization, budget clamping, and the budgeted loop (deadline,
  * first-item guarantee, per-item error capture, remaining reporting).
  *
+ * It also pins apply_item()'s routing: the four guards that turn an item down
+ * before any WooCommerce controller is touched, and — with recording doubles in
+ * place of the WooCommerce controllers — which controller, route and params an
+ * accepted item is handed to.
+ *
  * @package StoreDash\Tests
  */
 
@@ -20,8 +25,17 @@ require_once __DIR__ . '/../../inc/Products/Controllers/Products_Bulk_Controller
  */
 class Products_Bulk_ControllerTest extends TestCase {
 
+	/** @var array Product registry as it was before the test. */
+	private $products_before = array();
+
 	protected function setUp(): void {
-		StoreDash_Helpers::$logs = array();
+		StoreDash_Helpers::$logs    = array();
+		$this->products_before      = $GLOBALS['__test_products'];
+		$GLOBALS['__test_products'] = array();
+	}
+
+	protected function tearDown(): void {
+		$GLOBALS['__test_products'] = $this->products_before;
 	}
 
 	// ── normalize_items ─────────────────────────────────────────────────
@@ -246,5 +260,203 @@ class Products_Bulk_ControllerTest extends TestCase {
 		$this->assertTrue( $result['done'][1]['ok'] );
 		$this->assertCount( 1, StoreDash_Helpers::$logs );
 		$this->assertSame( 'error', StoreDash_Helpers::$logs[0]['level'] );
+	}
+
+	// ── apply_item: routing guards ──────────────────────────────────────
+
+	private function product( int $id, string $type = 'simple', int $parent_id = 0 ): WC_Product {
+		$product                           = new WC_Product( $id );
+		$product->type                     = $type;
+		$product->parent_id                = $parent_id;
+		$GLOBALS['__test_products'][ $id ] = $product;
+		return $product;
+	}
+
+	private function item( int $id, int $parent_id = 0 ): array {
+		return array(
+			'id'        => $id,
+			'parent_id' => $parent_id,
+			'data'      => array( 'status' => 'draft' ),
+		);
+	}
+
+	/**
+	 * Every guard returns before a WooCommerce controller or WP_REST_Request is
+	 * built, so no double is needed here: an item that slips past its guard ends
+	 * in "class not found" or in the wrong code, never in a quiet pass.
+	 *
+	 * @dataProvider rejected_items
+	 *
+	 * @param array  $products      [id, type, parent_id] rows to put in the store.
+	 * @param array  $item          Normalized item.
+	 * @param string $expected_code Per-item error code.
+	 */
+	public function test_apply_item_rejects_before_the_woocommerce_hand_off( array $products, array $item, string $expected_code ): void {
+		foreach ( $products as $row ) {
+			$this->product( $row[0], $row[1], $row[2] );
+		}
+
+		$outcome = ( new Products_Bulk_Controller() )->apply_item( $item );
+
+		$this->assertFalse( $outcome['ok'] );
+		$this->assertSame( $expected_code, $outcome['code'] );
+		$this->assertNotSame( '', $outcome['message'] );
+	}
+
+	public function rejected_items(): array {
+		return array(
+			'unknown product id'                    => array( array(), $this->item( 10 ), 'product_not_found' ),
+			'unknown id sent as a variation'        => array( array( array( 10, 'variable', 0 ) ), $this->item( 55, 10 ), 'product_not_found' ),
+			'product object with id 0'              => array( array( array( 0, 'simple', 0 ) ), $this->item( 0 ), 'product_not_found' ),
+			'parent_id given for a simple product'  => array( array( array( 10, 'simple', 0 ) ), $this->item( 10, 7 ), 'not_a_variation' ),
+			'parent_id given for a variable parent' => array( array( array( 10, 'variable', 0 ) ), $this->item( 10, 10 ), 'not_a_variation' ),
+			'variation under another parent'        => array( array( array( 55, 'variation', 10 ) ), $this->item( 55, 11 ), 'variation_parent_mismatch' ),
+			'orphan variation (parent 0)'           => array( array( array( 55, 'variation', 0 ) ), $this->item( 55, 10 ), 'variation_parent_mismatch' ),
+			'variation sent without parent_id'      => array( array( array( 55, 'variation', 10 ) ), $this->item( 55 ), 'variation_requires_parent_id' ),
+		);
+	}
+
+	// ── apply_item: which WooCommerce controller gets the write ─────────
+	// Own process each: they need a WP_REST_Request double (see the fixture).
+
+	/**
+	 * Controller with recording doubles in place of the WooCommerce ones.
+	 *
+	 * @return array{0: Products_Bulk_Controller, 1: Bulk_Test_WC_Controller, 2: Bulk_Test_WC_Controller} Controller, product double, variation double.
+	 */
+	private function controller_with_recording_doubles(): array {
+		require_once __DIR__ . '/fixtures/bulk-handoff-stubs.php';
+
+		$controller = new Products_Bulk_Controller();
+		$products   = new Bulk_Test_WC_Controller();
+		$variations = new Bulk_Test_WC_Controller();
+
+		$ref = new ReflectionProperty( Products_Bulk_Controller::class, 'wc_controllers' );
+		if ( PHP_VERSION_ID < 80100 ) {
+			$ref->setAccessible( true );
+		}
+		$ref->setValue(
+			$controller,
+			array(
+				'product'   => $products,
+				'variation' => $variations,
+			)
+		);
+
+		return array( $controller, $products, $variations );
+	}
+
+	/**
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
+	public function test_apply_item_sends_a_product_to_the_products_controller(): void {
+		list( $controller, $products, $variations ) = $this->controller_with_recording_doubles();
+		$this->product( 10, 'variable' );
+
+		$outcome = $controller->apply_item( $this->item( 10 ) );
+
+		$this->assertSame( array( 'ok' => true ), $outcome );
+		$this->assertCount( 0, $variations->requests, 'a product must never reach the variations controller' );
+		$this->assertCount( 1, $products->requests );
+		$request = $products->requests[0];
+		$this->assertSame( 'PUT', $request->method );
+		$this->assertSame( '/wc/v3/products/10', $request->route );
+		$this->assertSame( array( 'id' => 10 ), $request->url_params );
+		$this->assertSame( array( '_fields' => 'id' ), $request->query_params );
+		$this->assertSame(
+			array(
+				'status' => 'draft',
+				'id'     => 10,
+			),
+			$request->body_params
+		);
+	}
+
+	/**
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
+	public function test_apply_item_sends_a_variation_to_the_variations_controller_under_its_parent(): void {
+		list( $controller, $products, $variations ) = $this->controller_with_recording_doubles();
+		$this->product( 55, 'variation', 10 );
+
+		$outcome = $controller->apply_item( $this->item( 55, 10 ) );
+
+		$this->assertSame( array( 'ok' => true ), $outcome );
+		$this->assertCount( 0, $products->requests, 'a variation must never reach the products controller' );
+		$this->assertCount( 1, $variations->requests );
+		$request = $variations->requests[0];
+		$this->assertSame( 'PUT', $request->method );
+		$this->assertSame( '/wc/v3/products/10/variations/55', $request->route );
+		$this->assertSame(
+			array(
+				'product_id' => 10,
+				'id'         => 55,
+			),
+			$request->url_params
+		);
+		$this->assertSame(
+			array(
+				'status'     => 'draft',
+				'product_id' => 10,
+				'id'         => 55,
+			),
+			$request->body_params
+		);
+	}
+
+	/**
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
+	public function test_apply_item_accepts_a_parent_id_woocommerce_returns_as_a_string(): void {
+		// The parent check compares numbers: a numeric-string parent id from
+		// WooCommerce must still match the integer parent_id of the item.
+		list( $controller, $products, $variations ) = $this->controller_with_recording_doubles();
+		$this->product( 55, 'variation' )->parent_id = '10';
+
+		$this->assertSame( array( 'ok' => true ), $controller->apply_item( $this->item( 55, 10 ) ) );
+		$this->assertCount( 1, $variations->requests );
+		$this->assertCount( 0, $products->requests );
+	}
+
+	/**
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
+	public function test_apply_item_reports_the_woocommerce_error_of_a_failed_write(): void {
+		list( $controller, $products ) = $this->controller_with_recording_doubles();
+		$this->product( 10 );
+		$products->response = new WP_Error( 'woocommerce_rest_product_invalid_id', 'Invalid ID.' );
+
+		$this->assertSame(
+			array(
+				'ok'      => false,
+				'code'    => 'woocommerce_rest_product_invalid_id',
+				'message' => 'Invalid ID.',
+			),
+			$controller->apply_item( $this->item( 10 ) )
+		);
+	}
+
+	/**
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
+	public function test_rejected_items_never_reach_a_woocommerce_controller(): void {
+		list( $controller, $products, $variations ) = $this->controller_with_recording_doubles();
+		$this->product( 10, 'simple' );
+		$this->product( 55, 'variation', 10 );
+
+		$controller->apply_item( $this->item( 999 ) );    // product_not_found.
+		$controller->apply_item( $this->item( 10, 7 ) );  // not_a_variation.
+		$controller->apply_item( $this->item( 55, 11 ) ); // variation_parent_mismatch.
+		$controller->apply_item( $this->item( 55 ) );     // variation_requires_parent_id.
+
+		// Counts only: a failure here must not carry request objects back to the
+		// parent process (it has another suite's WP_REST_Request double loaded).
+		$this->assertCount( 0, $products->requests );
+		$this->assertCount( 0, $variations->requests );
 	}
 }

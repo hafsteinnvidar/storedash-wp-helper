@@ -50,6 +50,11 @@ class FBT_Renderer {
 		// belongs to the parent product.
 		$product_id = $product->is_type( 'variation' ) ? $product->get_parent_id() : $product->get_id();
 
+		// Type of the product `data-product-id` names (a variation's parent is
+		// variable). fbt-widget.js reads it: a variable main product needs the
+		// shopper's chosen variation sent along with the bundle.
+		$product_type = $product->is_type( 'variation' ) ? 'variable' : $product->get_type();
+
 		$bundle = FBT_Data::bundle( $product_id );
 		if ( null === $bundle ) {
 			return '';
@@ -84,6 +89,7 @@ class FBT_Renderer {
 		<div class="storedash-fbt-widget-container storedash-fbt--tokens"
 			style="<?php echo esc_attr( self::token_style( $config ) ); ?>"
 			data-product-id="<?php echo esc_attr( (string) $product_id ); ?>"
+			data-product-type="<?php echo esc_attr( (string) $product_type ); ?>"
 			data-discount="<?php echo esc_attr( (string) $discount ); ?>">
 			<div class="storedash-fbt-bundle storedash-fbt-layout-compact">
 				<?php if ( '' !== $title ) : ?>

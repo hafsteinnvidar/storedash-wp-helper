@@ -58,6 +58,18 @@ class Enquiry_Handler {
 	const MAX_MESSAGE_LENGTH = 2000;
 
 	/**
+	 * Lengths of the `customer_name` and `customer_email` columns of the
+	 * enquiry table (both VARCHAR(100), see
+	 * `StoreDash_Activator::create_enquiry_table()`), in characters.
+	 *
+	 * A value longer than its column makes `$wpdb->insert()` return false
+	 * before any SQL runs, so both are enforced in handle_submit() instead of
+	 * ending in "Failed to save your enquiry" on every attempt.
+	 */
+	const MAX_NAME_LENGTH  = 100;
+	const MAX_EMAIL_LENGTH = 100;
+
+	/**
 	 * Build the anti-bot stamp embedded in a rendered form.
 	 *
 	 * Returns a render timestamp plus an HMAC over it. The signature is what
@@ -303,11 +315,22 @@ class Enquiry_Handler {
 			}
 
 			// Sanitize and validate input
+			// is_string() on the email: a crafted `customer_email[]` is an array,
+			// which sanitize_email() cannot take (TypeError on PHP 8).
 			$product_id     = isset( $_POST['product_id'] ) ? absint( $_POST['product_id'] ) : 0;
-			$customer_email = isset( $_POST['customer_email'] ) ? sanitize_email( wp_unslash( $_POST['customer_email'] ) ) : '';
+			$customer_email = ( isset( $_POST['customer_email'] ) && is_string( $_POST['customer_email'] ) ) ? sanitize_email( wp_unslash( $_POST['customer_email'] ) ) : '';
 			$customer_name  = isset( $_POST['customer_name'] ) ? sanitize_text_field( wp_unslash( $_POST['customer_name'] ) ) : '';
 			$customer_phone = isset( $_POST['customer_phone'] ) ? sanitize_text_field( wp_unslash( $_POST['customer_phone'] ) ) : '';
 			$message        = isset( $_POST['message'] ) ? sanitize_textarea_field( wp_unslash( $_POST['message'] ) ) : '';
+
+			// The name is a display label, so an over-long one is cut to its
+			// column length rather than refused: losing the tail of a name must
+			// never lose the question. Counted in characters (UTF-8), the same
+			// way the column and wpdb count it, so a multibyte name is not cut
+			// early and never mid-character.
+			if ( mb_strlen( $customer_name, 'UTF-8' ) > self::MAX_NAME_LENGTH ) {
+				$customer_name = mb_substr( $customer_name, 0, self::MAX_NAME_LENGTH, 'UTF-8' );
+			}
 
 			/*
 			 * Marketing consent (ADR-019) is read here but deliberately plays no
@@ -334,6 +357,19 @@ class Enquiry_Handler {
 				wp_send_json_error(
 					array(
 						'message' => __( 'Please enter a valid email address.', 'storedash' ),
+					),
+					400
+				);
+				return;
+			}
+
+			// An address longer than its column cannot be cut to fit (a
+			// shortened address is a different address), so say what is wrong
+			// instead of letting the save below fail.
+			if ( mb_strlen( $customer_email, 'UTF-8' ) > self::MAX_EMAIL_LENGTH ) {
+				wp_send_json_error(
+					array(
+						'message' => __( 'Please use a shorter email address.', 'storedash' ),
 					),
 					400
 				);

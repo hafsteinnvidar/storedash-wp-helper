@@ -85,6 +85,18 @@ class StoreDash_Activator {
 
 		dbDelta( $sql_carts );
 
+		// Every cart write depends on this table. Report a failed create or
+		// update here; otherwise the only trace is a raw wpdb line per failed
+		// cart write. Reporting only — activation carries on either way.
+		$carts_error = $wpdb->last_error;
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- one existence check per activation / schema upgrade.
+		$carts_exists = (bool) $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $wpdb->esc_like( $carts_table ) ) );
+		if ( ! $carts_exists ) {
+			self::log( 'Carts table ' . $carts_table . ' is missing after table creation; carts cannot be stored. Database error: ' . ( '' !== (string) $carts_error ? $carts_error : 'none reported' ), 'error' );
+		} elseif ( ! empty( $carts_error ) ) {
+			self::log( 'Database error during carts table (' . $carts_table . ') creation: ' . $carts_error, 'error' );
+		}
+
 		// Create discount tables
 		self::create_discount_tables();
 
@@ -329,12 +341,6 @@ class StoreDash_Activator {
 			);
 			self::log( 'Created unique index for waitlist table' );
 		}
-
-		// Store DB version (no autoload - only needed during upgrades).
-		// 1.2.0: notify_channel (email|sms|both). dbDelta adds the column to
-		// existing tables; NOT NULL DEFAULT backfills old rows as 'email'.
-		// 1.3.0: customer_email nullable (SMS-only signups).
-		update_option( 'storedash_waitlist_db_version', '1.3.0', false );
 	}
 
 	/**
@@ -376,9 +382,6 @@ class StoreDash_Activator {
 		if ( ! empty( $wpdb->last_error ) ) {
 			self::log( 'Database error during enquiry table creation: ' . $wpdb->last_error, 'error' );
 		}
-
-		// Store DB version (no autoload - only needed during upgrades)
-		update_option( 'storedash_enquiry_db_version', '1.0.0', false );
 	}
 
 	/**
@@ -829,18 +832,32 @@ class StoreDash_Activator {
 	 * to queue per discount. Their handlers are gone (a queued activation could
 	 * re-enable a discount the merchant paused before its start_date; the
 	 * engines already enforce start/end dates at read time), so leftover jobs
-	 * are hygiene only. Guarded like uninstall.php — WC_Queue may not exist
-	 * when this runs from register_activation_hook before plugins_loaded.
+	 * are hygiene only. Guarded like uninstall.php — without WooCommerce's
+	 * queue there is nothing to cancel.
+	 *
+	 * Timing: on a plugin update this runs from `plugins_loaded`, before
+	 * `init`. Action Scheduler's data store is only ready from `init`
+	 * (priority 1); earlier, as_unschedule_all_actions() cancels nothing and
+	 * raises a _doing_it_wrong notice. So the cancel waits for `init` unless
+	 * `init` already ran (a real activation — the hook fires after `init`).
 	 */
 	private static function upgrade_discount_tables_to_1_6(): void {
 		if ( ! class_exists( 'WC_Queue' ) || ! function_exists( 'WC' ) ) {
 			return;
 		}
 
-		$queue = WC()->queue();
-		$queue->cancel_all( 'storedash_activate_discount' );
-		$queue->cancel_all( 'storedash_deactivate_discount' );
-		self::log( 'Cancelled pending discount activation/deactivation jobs' );
+		$cancel = static function () {
+			$queue = WC()->queue();
+			$queue->cancel_all( 'storedash_activate_discount' );
+			$queue->cancel_all( 'storedash_deactivate_discount' );
+			self::log( 'Cancelled pending discount activation/deactivation jobs' );
+		};
+
+		if ( did_action( 'init' ) ) {
+			$cancel();
+		} else {
+			add_action( 'init', $cancel, 20 );
+		}
 	}
 
 	/**

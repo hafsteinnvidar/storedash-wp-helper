@@ -191,6 +191,14 @@ class StoreDash_Product_Status_Support {
 					continue;
 				}
 				// Collection params only live on the readable handler.
+				// NOTE (dormant): `rest_endpoints` hands over the handlers as
+				// register_rest_route() stored them, where WooCommerce's `methods` is
+				// the string 'GET' — WordPress builds the array( 'GET' => true ) map
+				// only after this filter. So this check skips every handler and no
+				// enum is widened today (pinned by
+				// tests/Products/Product_Status_Support_Rest_EnumTest.php). Making it
+				// run changes which products the sync's list fetches return on stores
+				// with a status override — a deliberate change, not a drive-by fix.
 				if ( empty( $handler['methods']['GET'] ) ) {
 					continue;
 				}

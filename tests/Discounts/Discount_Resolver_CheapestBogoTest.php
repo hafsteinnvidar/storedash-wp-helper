@@ -13,6 +13,8 @@ use PHPUnit\Framework\TestCase;
 use StoreDash\Discounts\Engine\Discount_Resolver;
 use WC_Product;
 
+require_once __DIR__ . '/resolver-doubles.php'; // Resolver_Fake_Matcher, Resolver_Fake_DB.
+
 /**
  * @covers \StoreDash\Discounts\Engine\Discount_Resolver
  */
@@ -206,6 +208,15 @@ class Discount_Resolver_CheapestBogoTest extends TestCase {
 		$resolver = $this->make_resolver( array( $this->discount() ) );
 
 		$this->assertNull( $resolver->resolve( $a, 1, 'cart', 'a' ) );
+
+		// The free line is the cheapest unit in the cart, so a counted free line
+		// would soak up the free unit itself and 'a' would stay null either way.
+		// Pin the pool directly: only the two paid units are in it, so no set
+		// of 3 completes and nothing is given away.
+		$allocation = $resolver->allocate_cheapest( $this->discount() );
+		$this->assertSame( 2, $allocation->pool_units );
+		$this->assertSame( 0, $allocation->free_units );
+		$this->assertSame( array(), $allocation->lines );
 	}
 
 	// ── Settings ───────────────────────────────────────────────────────

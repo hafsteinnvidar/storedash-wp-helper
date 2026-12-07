@@ -90,6 +90,8 @@ class Seo_Bulk_Controller extends Abstract_Seo_Controller {
 				++$ok;
 			}
 		}
+		// One sitemap-cache clear per request when robots / canonical changed.
+		$this->writer->announce_changes();
 
 		return array(
 			'results'     => $results,

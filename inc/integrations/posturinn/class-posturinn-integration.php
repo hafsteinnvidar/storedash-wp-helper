@@ -24,7 +24,13 @@ class StoreDash_Posturinn_Integration extends StoreDash_Base_Integration {
 		$this->plugin_class = 'POSTIS_Admin';
 		$this->min_version  = '1.0.0';
 
-		// Add a meta flag when orders are updated from WooDash
+		// Add a meta flag when orders are updated from WooDash.
+		// NOTE: dormant. WooCommerce has no `woocommerce_rest_update_shop_order_object`
+		// action (a REST order save runs the `woocommerce_rest_pre_insert_shop_order_object`
+		// filter before saving and the `woocommerce_rest_insert_shop_order_object` action
+		// after it), so this callback never runs and `_woodash_managed` /
+		// `_woodash_last_update` are not written on any order. The callback also
+		// never saves the order. Do not rely on the marker until it is wired for real.
 		add_action( 'woocommerce_rest_update_shop_order_object', array( $this, 'mark_woodash_managed_order' ), 10, 3 );
 	}
 

@@ -22,6 +22,7 @@ use Automattic\WooCommerce\StoreApi\Schemas\V1\CartItemSchema;
 use Automattic\WooCommerce\StoreApi\Schemas\V1\ProductSchema;
 use StoreDash\Discounts\Engine\Discount_Matcher;
 use StoreDash\Discounts\Engine\Discount_Priority_Resolver;
+use StoreDash\Discounts\Engine\Trait_Sale_Check;
 use StoreDash\Discounts\Sync\Discount_DB_Handler;
 
 /**
@@ -30,6 +31,8 @@ use StoreDash\Discounts\Sync\Discount_DB_Handler;
  * @since 1.0.0
  */
 class Store_API_Integration {
+
+	use Trait_Sale_Check;
 
 	/**
 	 * Discount matcher instance.
@@ -87,13 +90,23 @@ class Store_API_Integration {
 	protected $is_pricing = false;
 
 	/**
+	 * Store API product-route callbacks currently running with the price
+	 * filters attached. The filters go on at 0 → 1 and come off at 1 → 0, so a
+	 * product request dispatched from inside another keeps them for the outer one.
+	 *
+	 * @var int
+	 */
+	protected $price_filter_depth = 0;
+
+	/**
 	 * Constructor - registers endpoint data on woocommerce_blocks_loaded.
 	 *
 	 * @since 1.0.0
 	 */
 	public function __construct() {
 		$this->register_endpoint_data();
-		add_filter( 'rest_pre_dispatch', array( $this, 'maybe_filter_product_prices' ), 10, 3 );
+		add_filter( 'rest_request_before_callbacks', array( $this, 'attach_product_price_filters' ), 10, 3 );
+		add_filter( 'rest_request_after_callbacks', array( $this, 'detach_product_price_filters' ), 10, 3 );
 	}
 
 	/**
@@ -104,7 +117,7 @@ class Store_API_Integration {
 	 * product shows at full price no matter what the price-display filters do on
 	 * the WordPress theme.
 	 *
-	 * Scope is deliberately narrow on two sides:
+	 * Scope is deliberately narrow on three sides:
 	 *
 	 * - Product routes ONLY, never cart/checkout. Cart lines are priced by
 	 *   Cart_Discount_Orchestrator with the full cart context (conditions,
@@ -114,36 +127,107 @@ class Store_API_Integration {
 	 *   and writes what it finds back to Supabase as the merchant's own price —
 	 *   discounted values there would be re-imported as regular prices and
 	 *   compound on the next discount.
+	 * - Only while the matched route's own callback runs: attached on
+	 *   `rest_request_before_callbacks`, removed again on
+	 *   `rest_request_after_callbacks` (detach_product_price_filters). They used
+	 *   to go on at `rest_pre_dispatch` and stay for the rest of the PHP request.
+	 *   WordPress fires `rest_pre_dispatch` for every sub-request of a batch,
+	 *   even one that matches no route, so a Store API batch of
+	 *   `POST /wc/store/v1/products` + `/wc/store/v1/checkout` priced the cart
+	 *   through these display filters (a "not with coupons" rule stacked on a
+	 *   coupon). The before/after pair only fires for a matched handler.
 	 *
 	 * @since 1.9.1
 	 *
-	 * @param mixed            $result  Pre-dispatch short-circuit value.
-	 * @param \WP_REST_Server  $server  REST server instance.
-	 * @param \WP_REST_Request $request Request being dispatched.
-	 * @return mixed Untouched $result — this filter is used as a routing hook.
+	 * @param mixed            $response Response so far (null, or a WP_Error).
+	 * @param array            $handler  Matched route handler.
+	 * @param \WP_REST_Request $request  Request being dispatched.
+	 * @return mixed Untouched $response — this filter is used as a routing hook.
 	 */
-	public function maybe_filter_product_prices( $result, $server, $request ) {
+	public function attach_product_price_filters( $response, $handler, $request ) {
+		if ( ! $this->is_product_route( $request ) ) {
+			return $response;
+		}
+
+		if ( 0 === $this->price_filter_depth ) {
+			if ( ! $this->get_matcher()->has_active_discounts() ) {
+				return $response;
+			}
+
+			add_filter( 'woocommerce_product_get_price', array( $this, 'filter_product_price' ), 100, 2 );
+			add_filter( 'woocommerce_product_variation_get_price', array( $this, 'filter_product_price' ), 100, 2 );
+			add_filter( 'woocommerce_variation_prices_price', array( $this, 'filter_variation_prices_price' ), 100, 2 );
+			add_filter( 'woocommerce_get_variation_prices_hash', array( $this, 'filter_variation_prices_hash' ), 100 );
+			add_filter( 'woocommerce_product_is_on_sale', array( $this, 'filter_product_is_on_sale' ), 100, 2 );
+		}
+
+		++$this->price_filter_depth;
+
+		return $response;
+	}
+
+	/**
+	 * Remove the discounted-price filters once a Store API product route's
+	 * callback has returned, so nothing later in the same PHP request (another
+	 * batch sub-request, a cart calculation, the rest of a page render) reads
+	 * prices through them.
+	 *
+	 * @param mixed            $response Response from the route callback.
+	 * @param array            $handler  Matched route handler.
+	 * @param \WP_REST_Request $request  Request that was dispatched.
+	 * @return mixed Untouched $response — this filter is used as a routing hook.
+	 */
+	public function detach_product_price_filters( $response, $handler, $request ) {
+		if ( 0 === $this->price_filter_depth || ! $this->is_product_route( $request ) ) {
+			return $response;
+		}
+
+		--$this->price_filter_depth;
+
+		if ( 0 === $this->price_filter_depth ) {
+			remove_filter( 'woocommerce_product_get_price', array( $this, 'filter_product_price' ), 100 );
+			remove_filter( 'woocommerce_product_variation_get_price', array( $this, 'filter_product_price' ), 100 );
+			remove_filter( 'woocommerce_variation_prices_price', array( $this, 'filter_variation_prices_price' ), 100 );
+			remove_filter( 'woocommerce_get_variation_prices_hash', array( $this, 'filter_variation_prices_hash' ), 100 );
+			remove_filter( 'woocommerce_product_is_on_sale', array( $this, 'filter_product_is_on_sale' ), 100 );
+		}
+
+		return $response;
+	}
+
+	/**
+	 * Whether a REST request targets a Store API product route.
+	 *
+	 * @param mixed $request Request being dispatched.
+	 * @return bool
+	 */
+	protected function is_product_route( $request ) {
 		if ( ! is_object( $request ) || ! method_exists( $request, 'get_route' ) ) {
-			return $result;
+			return false;
 		}
 
 		// Matches /wc/store/v1/products, /products/<id> and /products/collection-data,
 		// and excludes /wc/store/v1/cart*.
-		if ( ! preg_match( '#^/wc/store/v\d+/products#', (string) $request->get_route() ) ) {
-			return $result;
+		return (bool) preg_match( '#^/wc/store/v\d+/products#', (string) $request->get_route() );
+	}
+
+	/**
+	 * Whether WooCommerce is in the middle of calculating cart totals.
+	 *
+	 * Defence in depth for the price filters below (same guard as
+	 * Compat\Display_Price_Scope): cart lines are priced by
+	 * Cart_Discount_Orchestrator with the full cart context, and a
+	 * display-context swap must never reach a charge — however the filters came
+	 * to be attached.
+	 *
+	 * @return bool
+	 */
+	protected function cart_is_calculating() {
+		if ( ! function_exists( 'did_action' ) ) {
+			return false;
 		}
 
-		if ( ! $this->get_matcher()->has_active_discounts() ) {
-			return $result;
-		}
-
-		add_filter( 'woocommerce_product_get_price', array( $this, 'filter_product_price' ), 100, 2 );
-		add_filter( 'woocommerce_product_variation_get_price', array( $this, 'filter_product_price' ), 100, 2 );
-		add_filter( 'woocommerce_variation_prices_price', array( $this, 'filter_variation_prices_price' ), 100, 2 );
-		add_filter( 'woocommerce_get_variation_prices_hash', array( $this, 'filter_variation_prices_hash' ), 100 );
-		add_filter( 'woocommerce_product_is_on_sale', array( $this, 'filter_product_is_on_sale' ), 100, 2 );
-
-		return $result;
+		return did_action( 'woocommerce_before_calculate_totals' ) > did_action( 'woocommerce_after_calculate_totals' );
 	}
 
 	/**
@@ -165,7 +249,7 @@ class Store_API_Integration {
 	 * @return bool
 	 */
 	public function filter_product_is_on_sale( $on_sale, $product ) {
-		if ( $on_sale || $this->is_pricing ) {
+		if ( $on_sale || $this->is_pricing || $this->cart_is_calculating() ) {
 			return $on_sale;
 		}
 
@@ -176,7 +260,51 @@ class Store_API_Integration {
 			$this->is_pricing = false;
 		}
 
-		return $result && null !== $result->unit_price;
+		if ( $result && null !== $result->unit_price ) {
+			return true;
+		}
+
+		return $this->variation_has_live_merchant_sale( $product );
+	}
+
+	/**
+	 * Whether a variable product WooCommerce just reported as "not on sale"
+	 * still has a variation on a live merchant sale.
+	 *
+	 * WC_Product_Variable::is_on_sale() is
+	 * `regular_price !== sale_price && sale_price === price` over the variation
+	 * price lists. filter_variation_prices_price() lowers `price` for every
+	 * variation a rule discounts, and WooCommerce then resets that variation's
+	 * `sale_price` to its regular price — so the second half fails for the
+	 * whole product and a real merchant sale on a sibling variation stops
+	 * counting. The cheapest-variation check above does not see it when that
+	 * variation carries no rule.
+	 *
+	 * The variations are only loaded when that second half is what failed. A
+	 * product no price filter touched keeps WooCommerce's own answer, so a
+	 * product listing pays nothing extra for it.
+	 *
+	 * @param mixed $product Product from `woocommerce_product_is_on_sale`.
+	 * @return bool
+	 */
+	protected function variation_has_live_merchant_sale( $product ) {
+		if ( ! $product instanceof \WC_Product || ! $product->is_type( 'variable' ) || ! function_exists( 'wc_get_product' ) ) {
+			return false;
+		}
+
+		$prices = $product->get_variation_prices();
+		if ( ! isset( $prices['price'], $prices['sale_price'] ) || $prices['sale_price'] === $prices['price'] ) {
+			return false;
+		}
+
+		foreach ( $product->get_visible_children() as $child_id ) {
+			$child = wc_get_product( $child_id );
+			if ( $child instanceof \WC_Product && $this->is_product_on_merchant_sale( $child ) ) {
+				return true;
+			}
+		}
+
+		return false;
 	}
 
 	/**
@@ -189,7 +317,7 @@ class Store_API_Integration {
 	 * @return string|float Discounted price, or the original when nothing applies.
 	 */
 	public function filter_product_price( $price, $product ) {
-		if ( $this->is_pricing ) {
+		if ( $this->is_pricing || $this->cart_is_calculating() ) {
 			return $price;
 		}
 
@@ -212,7 +340,7 @@ class Store_API_Integration {
 	 * @return string|float Discounted price, or the original when nothing applies.
 	 */
 	public function filter_variation_prices_price( $price, $variation ) {
-		if ( $this->is_pricing ) {
+		if ( $this->is_pricing || $this->cart_is_calculating() ) {
 			return $price;
 		}
 
@@ -428,9 +556,7 @@ class Store_API_Integration {
 
 			// Calculate savings for BOGO item
 			if ( isset( $cart_item['data'] ) ) {
-				$original                  = $cart_item['data']->get_regular_price();
-				$current                   = $cart_item['data']->get_price();
-				$savings                   = ( $original - $current ) * $cart_item['quantity'];
+				$savings                   = $this->bogo_free_line_savings( $cart_item );
 				$data['savings']           = $savings;
 				$data['savings_formatted'] = \wc_price( $savings );
 			}
@@ -962,9 +1088,7 @@ class Store_API_Integration {
 		foreach ( \WC()->cart->get_cart() as $cart_item ) {
 			// BOGO savings
 			if ( ! empty( $cart_item['storedash_is_free_item'] ) && isset( $cart_item['data'] ) ) {
-				$original = $cart_item['data']->get_regular_price();
-				$current  = $cart_item['data']->get_price();
-				$total   += ( $original - $current ) * $cart_item['quantity'];
+				$total += $this->bogo_free_line_savings( $cart_item );
 			}
 
 			// Price-rule / quantity savings. Quantity winners write BOTH the
@@ -980,6 +1104,25 @@ class Store_API_Integration {
 		}
 
 		return $total;
+	}
+
+	/**
+	 * What a "same product" BOGO rule took off one free cart line.
+	 *
+	 * Measured from the same no-discount price Bogo_Discount_Rule::set_free_item_price()
+	 * starts from — the merchant's live sale price, else the regular price —
+	 * so the reported saving is what the rule really removed, not the gap to a
+	 * regular price the shopper would not have paid anyway.
+	 *
+	 * @param array $cart_item Free cart line (with its `data` product).
+	 * @return float Saving for the whole line, never negative.
+	 */
+	protected function bogo_free_line_savings( $cart_item ) {
+		$product = $cart_item['data'];
+		$sale    = $this->active_sale_price( $product );
+		$base    = ( $sale > 0 ) ? $sale : (float) $product->get_regular_price();
+
+		return max( 0.0, $base - (float) $product->get_price() ) * (int) $cart_item['quantity'];
 	}
 
 	/**

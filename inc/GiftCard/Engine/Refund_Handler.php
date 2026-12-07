@@ -17,6 +17,12 @@
  *    the merchant). `adjust` row, `refund_purchase:{refund_id}:{card_id}`. A
  *    full refund with no line items (order marked Refunded, amount-only full
  *    refund) takes back the face value not yet refunded on every purchase line.
+ *    Refund amounts are cash, so a line partly paid by Rewards credit (a
+ *    negative fee line) is measured against its cash part; with no cash part
+ *    the refunded quantity counts. An order with nothing to refund in cash
+ *    (Rewards credit, 100% coupon) that is marked Refunded by hand gets no
+ *    WooCommerce refund: the status hook takes the face value back,
+ *    `refund_purchase:order-{order}:{card_id}`.
  *
  * Marking an order Refunded also returns whatever the cards still hold on it
  * (`refund:order-{order}:{card}:{n}`, n = spend count). That covers manual
@@ -36,7 +42,9 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
+use StoreDash\Credit\Engine\Spend_Handler;
 use StoreDash\Credit\Money;
+use StoreDash\Credit\Payment_Fee_Pass;
 use StoreDash\GiftCard\Card_Ledger;
 use StoreDash\GiftCard\Gift_Card_Webhook;
 use StoreDash\GiftCard\Product\Recipient_Fields;
@@ -260,6 +268,7 @@ class Refund_Handler {
 		// wc_create_refund flips the status (→ here) BEFORE woocommerce_order_refunded,
 		// so the refund already exists: pass its id so the ledger row (and the mirror's
 		// woo_refund_id) link to it. Manual status changes have no refund → null.
+		$manual = ! isset( $this->refund_in_progress[ $order->get_id() ] );
 		$refund = null;
 		if ( isset( $this->refund_in_progress[ $order->get_id() ] ) ) {
 			$refund = wc_get_order( $this->refund_in_progress[ $order->get_id() ] );
@@ -283,6 +292,14 @@ class Refund_Handler {
 				continue;
 			}
 			$changed = $this->refund_to_card( $order, (int) $card_id, (float) $totals['outstanding'], $key . ':' . $n, $refund_id ) || $changed;
+		}
+		// Manual status change on an order with nothing to refund in cash (paid by
+		// Rewards credit or a 100% coupon): WooCommerce creates no refund, so
+		// on_refund never runs — the cards the order BOUGHT are taken back here.
+		// Item returns were settled per refund (same gate as Rewards credit's
+		// release in Spend_Handler::on_status_changed).
+		if ( $manual && (float) $order->get_total() <= Money::EPSILON && ! Spend_Handler::has_item_refunds( $order ) ) {
+			$changed = $this->reclaim_all_purchases( $order, null, wc_get_price_decimals() ) || $changed;
 		}
 		if ( $changed ) {
 			$order->save();
@@ -361,7 +378,7 @@ class Refund_Handler {
 			abs( (float) $refund->get_amount() ),
 			$cash_total,
 			$cash_total > Money::EPSILON ? 0.0 : $this->refunded_lines_value( $order, $refund ),
-			$cash_total > Money::EPSILON ? 0.0 : $cash_total + $card_paid
+			$cash_total > Money::EPSILON ? 0.0 : $cash_total + $card_paid + $this->other_fee_reductions( $order )
 		);
 		if ( $cash_total <= Money::EPSILON && ! empty( $refund->get_items( 'line_item' ) ) && 0 === $this->line_qty_left( $order, $refund ) ) {
 			$share = 1.0; // Last line quantity refunded: whatever is still held, no rounding left over.
@@ -423,7 +440,33 @@ class Refund_Handler {
 	}
 
 	/**
-	 * Gross value of a refund's lines, excluding gift card fee lines.
+	 * What reduced a card-only order's total besides the gift cards: Rewards
+	 * credit and any other negative (discount) fee line, as positive amounts.
+	 *
+	 * The gross order value before gift cards is cash + card payment + this, so
+	 * the cards only get back their part of a refunded line's share. 0 for an
+	 * order with no such fee line.
+	 *
+	 * @param \WC_Order $order Order.
+	 * @return float
+	 */
+	protected function other_fee_reductions( \WC_Order $order ): float {
+		$sum = 0.0;
+		foreach ( $order->get_items( 'fee' ) as $fee ) {
+			if ( (int) $fee->get_meta( Redemption::FEE_ITEM_META, true ) > 0 ) {
+				continue; // Gift card fee: counted as the card payment.
+			}
+			$gross = (float) $fee->get_total() + (float) $fee->get_total_tax();
+			if ( $gross < 0 ) {
+				$sum += abs( $gross );
+			}
+		}
+		return $sum;
+	}
+
+	/**
+	 * Gross value of a refund's lines, excluding gift card / Rewards credit fee
+	 * lines and refunds of any other negative (discount) fee line.
 	 *
 	 * A line refunded by quantity with a zero amount (the only line refund
 	 * wp-admin allows on a card-only order when taxes are on) counts at the
@@ -436,7 +479,7 @@ class Refund_Handler {
 	protected function refunded_lines_value( \WC_Order $order, \WC_Order_Refund $refund ): float {
 		$value = 0.0;
 		foreach ( $refund->get_items( array( 'line_item', 'shipping', 'fee' ) ) as $item ) {
-			if ( $item instanceof \WC_Order_Item_Fee && (int) $item->get_meta( Redemption::FEE_ITEM_META, true ) > 0 ) {
+			if ( Payment_Fee_Pass::is_payment_fee_item( $item ) || $this->refunds_negative_fee( $order, $item ) ) {
 				continue;
 			}
 			$line = abs( (float) $item->get_total() ) + abs( (float) $item->get_total_tax() );
@@ -450,6 +493,27 @@ class Refund_Handler {
 			$value += $line;
 		}
 		return $value;
+	}
+
+	/**
+	 * Whether a refund item is the refund of a negative fee line of the order
+	 * (a payment or discount, not goods). The refund row itself may carry no
+	 * meta of ours, so the parent line (`_refunded_item_id`) decides.
+	 *
+	 * @param \WC_Order $order Order.
+	 * @param object    $item  Refund item.
+	 * @return bool
+	 */
+	protected function refunds_negative_fee( \WC_Order $order, $item ): bool {
+		$parent_id = (int) $item->get_meta( '_refunded_item_id', true );
+		$parent    = $parent_id > 0 ? $order->get_item( $parent_id ) : null;
+		if ( ! $parent || ! is_callable( array( $parent, 'get_total' ) ) ) {
+			return false;
+		}
+		if ( is_callable( array( $parent, 'is_type' ) ) && ! $parent->is_type( 'fee' ) ) {
+			return false;
+		}
+		return (float) $parent->get_total() < 0;
 	}
 
 	/**
@@ -486,7 +550,7 @@ class Refund_Handler {
 			$value = self::face_value_refunded(
 				abs( (float) $refund_item->get_total() ) + abs( (float) $refund_item->get_total_tax() ),
 				abs( (int) $refund_item->get_quantity() ),
-				(float) $original->get_total() + (float) $original->get_total_tax(),
+				$this->line_cash_paid( $order, (float) $original->get_total() + (float) $original->get_total_tax() ),
 				(float) $original->get_subtotal(),
 				(int) $original->get_quantity(),
 				$decimals
@@ -528,15 +592,15 @@ class Refund_Handler {
 	 * Full refund without line items: every purchase line loses the face value
 	 * its earlier line refunds did not already take.
 	 *
-	 * @param \WC_Order        $order    Order.
-	 * @param \WC_Order_Refund $refund   Refund.
-	 * @param int              $decimals Price decimals.
+	 * @param \WC_Order             $order    Order.
+	 * @param \WC_Order_Refund|null $refund   Refund (null = order marked Refunded with no refund: every refund is an earlier one).
+	 * @param int                   $decimals Price decimals.
 	 * @return bool Whether any purchase line had value left to take.
 	 */
-	protected function reclaim_all_purchases( \WC_Order $order, \WC_Order_Refund $refund, int $decimals ): bool {
+	protected function reclaim_all_purchases( \WC_Order $order, ?\WC_Order_Refund $refund, int $decimals ): bool {
 		$earlier = array();
 		foreach ( $order->get_refunds() as $each ) {
-			if ( $each instanceof \WC_Order_Refund && (int) $each->get_id() !== (int) $refund->get_id() ) {
+			if ( $each instanceof \WC_Order_Refund && ( null === $refund || (int) $each->get_id() !== (int) $refund->get_id() ) ) {
 				$earlier[] = $each;
 			}
 		}
@@ -557,7 +621,7 @@ class Refund_Handler {
 					$taken += self::face_value_refunded(
 						abs( (float) $refund_item->get_total() ) + abs( (float) $refund_item->get_total_tax() ),
 						abs( (int) $refund_item->get_quantity() ),
-						(float) $item->get_total() + (float) $item->get_total_tax(),
+						$this->line_cash_paid( $order, (float) $item->get_total() + (float) $item->get_total_tax() ),
 						$face,
 						(int) $item->get_quantity(),
 						$decimals
@@ -572,6 +636,32 @@ class Refund_Handler {
 			$this->apply_reclaim( $order, $refund, self::reclaim( $value, $this->card_balances( $card_ids ), $decimals ) );
 		}
 		return $handled;
+	}
+
+	/**
+	 * The cash-paid part of a purchase line's gross.
+	 *
+	 * Rewards credit pays through a negative fee line, so the line keeps its full
+	 * total while WooCommerce only refunds cash. A refund amount is measured
+	 * against the line's share of that cash (0 when the order was paid without
+	 * cash → the refunded quantity counts). No such fee line → the gross itself.
+	 *
+	 * @param \WC_Order $order      Order.
+	 * @param float     $line_gross Line total incl. tax, after coupons.
+	 * @return float
+	 */
+	protected function line_cash_paid( \WC_Order $order, float $line_gross ): float {
+		$fees = 0.0;
+		foreach ( $order->get_items( 'fee' ) as $fee ) {
+			if ( Payment_Fee_Pass::is_payment_fee_item( $fee ) && (float) $fee->get_total() < 0 ) {
+				$fees += abs( (float) $fee->get_total() );
+			}
+		}
+		if ( $fees <= Money::EPSILON ) {
+			return $line_gross;
+		}
+		$cash = max( 0.0, (float) $order->get_total() );
+		return $line_gross * $cash / ( $cash + $fees );
 	}
 
 	/**
@@ -592,24 +682,36 @@ class Refund_Handler {
 	}
 
 	/**
-	 * Write a reclaim plan (`refund_purchase:{refund_id}:{card_id}`) and note any shortfall.
+	 * Write a reclaim plan (`refund_purchase:{refund_id}:{card_id}`, or
+	 * `refund_purchase:order-{order}:{card_id}` when there is no refund) and
+	 * note any shortfall.
 	 *
-	 * @param \WC_Order        $order  Order.
-	 * @param \WC_Order_Refund $refund Refund.
-	 * @param array            $plan   Refund_Handler::reclaim() result.
+	 * @param \WC_Order             $order  Order.
+	 * @param \WC_Order_Refund|null $refund Refund (null = order marked Refunded with no refund).
+	 * @param array                 $plan   Refund_Handler::reclaim() result.
 	 */
-	protected function apply_reclaim( \WC_Order $order, \WC_Order_Refund $refund, array $plan ): void {
+	protected function apply_reclaim( \WC_Order $order, ?\WC_Order_Refund $refund, array $plan ): void {
+		if ( $refund ) {
+			$key_prefix = 'refund_purchase:' . $refund->get_id() . ':';
+			$refund_id  = $refund->get_id();
+			/* translators: %d: refund id */
+			$note = sprintf( __( 'Gift card purchase refunded (refund #%d).', 'storedash' ), $refund->get_id() );
+		} else {
+			$key_prefix = 'refund_purchase:order-' . $order->get_id() . ':';
+			$refund_id  = null;
+			$note       = __( 'Gift card purchase refunded (order marked Refunded).', 'storedash' );
+		}
+
 		foreach ( $plan['take'] as $card_id => $amount ) {
 			$result = $this->ledger->move(
 				(int) $card_id,
 				-$amount,
 				Card_Ledger::TYPE_ADJUST,
-				'refund_purchase:' . $refund->get_id() . ':' . (int) $card_id,
+				$key_prefix . (int) $card_id,
 				array(
 					'order_id'  => $order->get_id(),
-					'refund_id' => $refund->get_id(),
-					/* translators: %d: refund id */
-					'note'      => sprintf( __( 'Gift card purchase refunded (refund #%d).', 'storedash' ), $refund->get_id() ),
+					'refund_id' => $refund_id,
+					'note'      => $note,
 				)
 			);
 			if ( is_array( $result ) && ! empty( $result['created'] ) ) {

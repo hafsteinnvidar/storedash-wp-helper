@@ -347,18 +347,6 @@ class Enquiry_Config {
 	}
 
 	/**
-	 * Whether the current placement renders a trigger button plus modal.
-	 *
-	 * Derived, never configured: tab placement is always inline, summary
-	 * placement is always modal. See the class docblock.
-	 *
-	 * @return bool
-	 */
-	public static function is_modal(): bool {
-		return self::POSITION_SUMMARY === self::position();
-	}
-
-	/**
 	 * Resolve the injection priority, clamped to the allowed set.
 	 *
 	 * @return int

@@ -144,7 +144,6 @@ class Waitlist_Renderer {
 					data-error-phone-required="<?php echo esc_attr( self::copy( $config, 'error_phone_required' ) ); ?>"
 					data-error-email-required="<?php echo esc_attr( self::copy( $config, 'error_email_required' ) ); ?>"
 				<?php endif; ?>>
-				<?php wp_nonce_field( 'storedash_waitlist_submit', 'storedash_waitlist_nonce' ); ?>
 
 				<?php if ( ! empty( $variations ) ) : ?>
 					<div class="storedash-waitlist-field">

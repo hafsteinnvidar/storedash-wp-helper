@@ -465,11 +465,20 @@ class Head_Renderer {
 		}
 
 		if ( function_exists( 'is_shop' ) && is_shop() ) {
+			if ( is_search() ) {
+				// Product search (`?s=…&post_type=product`) is the product archive, not the
+				// Shop page: WP keeps its search title, no canonical (robots still apply).
+				return null;
+			}
 			$shop_id = (int) wc_get_page_id( 'shop' );
 			if ( $shop_id <= 0 ) {
 				return null;
 			}
-			$ctx          = $this->post_context( get_post( $shop_id ), $base );
+			$ctx = $this->post_context( get_post( $shop_id ), $base );
+			if ( null === $ctx ) {
+				// Shop page was deleted: WC keeps the stale ID and still serves the archive.
+				return null;
+			}
 			$ctx['url']   = (string) get_post_type_archive_link( 'product' );
 			$ctx['paged'] = max( 1, (int) get_query_var( 'paged' ) );
 			$ctx['type']  = 'shop';
@@ -526,6 +535,9 @@ class Head_Renderer {
 		}
 
 		$short = (string) $product->get_short_description();
+		// A password-protected product must not leak its text through the fallback
+		// description; an SEO description the merchant wrote (meta) is still used.
+		$protected = post_password_required( $id );
 
 		return array_merge(
 			$base,
@@ -537,7 +549,7 @@ class Head_Renderer {
 				'url'         => (string) get_permalink( $id ),
 				'meta'        => $meta,
 				'vars'        => $vars,
-				'description' => '' !== trim( $short ) ? $short : (string) $product->get_description(),
+				'description' => $protected ? '' : ( '' !== trim( $short ) ? $short : (string) $product->get_description() ),
 				'image'       => $this->image_url( $meta['og_image'], (int) $product->get_image_id() ),
 				'product'     => array(
 					'price'        => '' !== $price_raw ? wc_format_decimal( $price_raw, wc_get_price_decimals() ) : '',
@@ -561,6 +573,8 @@ class Head_Renderer {
 		}
 		$meta = $this->meta_reader->for_post( (int) $post->ID );
 		$name = wp_specialchars_decode( get_the_title( $post ), ENT_QUOTES );
+		// Same rule as product_context(): no fallback description from protected content.
+		$protected = post_password_required( $post );
 
 		return array_merge(
 			$base,
@@ -575,7 +589,7 @@ class Head_Renderer {
 					'page'  => $name,
 					'store' => $base['site_name'],
 				),
-				'description' => '' !== trim( (string) $post->post_excerpt ) ? (string) $post->post_excerpt : (string) $post->post_content,
+				'description' => $protected ? '' : ( '' !== trim( (string) $post->post_excerpt ) ? (string) $post->post_excerpt : (string) $post->post_content ),
 				'image'       => $this->image_url( $meta['og_image'], $meta['thumbnail_id'] ),
 			)
 		);
@@ -659,13 +673,14 @@ class Head_Renderer {
 
 	/**
 	 * Name of the first term in the first taxonomy that has one (object term
-	 * cache is already primed by the main query).
+	 * cache is already primed by the main query). Public: Schema_Output reads
+	 * the JSON-LD brand / category through it, so both always agree.
 	 *
 	 * @param int      $post_id    Post ID.
 	 * @param string[] $taxonomies Taxonomies in priority order.
 	 * @return string
 	 */
-	private static function first_term_name( int $post_id, array $taxonomies ): string {
+	public static function first_term_name( int $post_id, array $taxonomies ): string {
 		foreach ( $taxonomies as $taxonomy ) {
 			if ( ! taxonomy_exists( $taxonomy ) ) {
 				continue;

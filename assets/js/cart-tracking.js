@@ -37,7 +37,12 @@
         this.captureCheckoutField.bind(this)
       )
 
-      // Listen for email opt-out
+      // Listen for email opt-out.
+      // NOTE: nothing renders `.woodash-email-opt-out` or `#woodash-opt-in`
+      // yet (no checkout template, block or storefront outputs them), so the
+      // two listeners below and optOut()/optIn() never fire today. The
+      // endpoints they post to are live and feed `email_opt_out` in the cart
+      // webhook; only the shopper-facing control is missing.
       $(document).on('click', '.woodash-email-opt-out', this.optOut.bind(this))
 
       // Listen for email opt-in

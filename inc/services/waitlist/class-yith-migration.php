@@ -152,11 +152,13 @@ class YITH_Migration {
 			INNER JOIN $waitlists_table w ON u.list_id = w.list_id"
 		);
 
-		// Get stock status breakdown per waitlist for summary
+		// Get stock status breakdown per waitlist for summary. COUNT(*) per
+		// group is the list's subscriber count: list_id is the waitlists
+		// primary key, so the join yields one row per subscriber.
 		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 		$waitlists = $wpdb->get_results(
 			"SELECT w.product_id, w.variation_id, w.list_id,
-				(SELECT COUNT(*) FROM $users_table u2 WHERE u2.list_id = w.list_id) as user_count
+				COUNT(*) as user_count
 			FROM $waitlists_table w
 			INNER JOIN $users_table u ON u.list_id = w.list_id
 			GROUP BY w.list_id",
@@ -165,6 +167,14 @@ class YITH_Migration {
 
 		$in_stock_entries     = 0;
 		$out_of_stock_entries = 0;
+
+		// One row per waitlisted product and no LIMIT: warm the caches in
+		// batches so the loop below does not query once per product.
+		$target_ids = array();
+		foreach ( (array) $waitlists as $row ) {
+			$target_ids[] = ! empty( $row['variation_id'] ) ? (int) $row['variation_id'] : (int) $row['product_id'];
+		}
+		$this->prime_product_caches( $target_ids );
 
 		foreach ( $waitlists as $row ) {
 			$target_id = ! empty( $row['variation_id'] ) ? (int) $row['variation_id'] : (int) $row['product_id'];
@@ -212,6 +222,11 @@ class YITH_Migration {
 			INNER JOIN $waitlists_table w ON u.list_id = w.list_id"
 		);
 
+		// The date alone is not unique (same-second signups; every subscriber
+		// YITH carried over from before 3.0 has '0000-00-00 00:00:00'), and
+		// MySQL may order such ties differently for each LIMIT/OFFSET. The
+		// users table's primary key makes the order total, so walking the
+		// pages returns every subscriber exactly once.
 		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 		$rows = $wpdb->get_results(
 			$wpdb->prepare(
@@ -224,13 +239,29 @@ class YITH_Migration {
 					u.registration_date_gmt
 				FROM $users_table u
 				INNER JOIN $waitlists_table w ON u.list_id = w.list_id
-				ORDER BY u.registration_date_gmt ASC
+				ORDER BY u.registration_date_gmt ASC, u.ID ASC
 				LIMIT %d OFFSET %d",
 				$per_page,
 				$offset
 			),
 			ARRAY_A
 		);
+
+		// Warm the user and product caches for this page in batches, so the
+		// loop below does not query once per row.
+		$user_ids   = array();
+		$target_ids = array();
+		foreach ( (array) $rows as $row ) {
+			if ( ! empty( $row['user_id'] ) ) {
+				$user_ids[] = (int) $row['user_id'];
+			}
+			$target_ids[] = ! empty( $row['variation_id'] ) ? (int) $row['variation_id'] : (int) $row['product_id'];
+		}
+		$user_ids = array_values( array_unique( $user_ids ) );
+		if ( ! empty( $user_ids ) ) {
+			cache_users( $user_ids );
+		}
+		$this->prime_product_caches( $target_ids );
 
 		$data = array();
 		foreach ( $rows as $row ) {
@@ -269,7 +300,7 @@ class YITH_Migration {
 				'customer_email'       => $row['user_email'],
 				'customer_name'        => $customer_name,
 				'stock_status'         => $stock_status,
-				'created_at'           => gmdate( 'Y-m-d\TH:i:s\Z', strtotime( $row['registration_date_gmt'] ) ),
+				'created_at'           => $this->format_created_at( $row['registration_date_gmt'] ),
 			);
 		}
 
@@ -291,6 +322,44 @@ class YITH_Migration {
 			),
 			200
 		);
+	}
+
+	/**
+	 * Signup time of a YITH row as ISO 8601 (UTC).
+	 *
+	 * Subscribers YITH carried over from its pre-3.0 storage have no date
+	 * ('0000-00-00 00:00:00', the column default). That used to be sent as
+	 * year -0001, which the Storedash database rejects, so those subscribers
+	 * could never be imported. A missing or unreadable date becomes the time
+	 * of the export instead; the subscriber is always kept.
+	 *
+	 * @param mixed $registration_date_gmt The row's registration_date_gmt.
+	 * @return string
+	 */
+	private function format_created_at( $registration_date_gmt ): string {
+		$timestamp = strtotime( (string) $registration_date_gmt );
+		if ( false === $timestamp || $timestamp <= 0 ) {
+			$timestamp = time();
+		}
+
+		return gmdate( 'Y-m-d\TH:i:s\Z', $timestamp );
+	}
+
+	/**
+	 * Load posts, their meta and their terms into the object cache in batches.
+	 *
+	 * Cache priming only: wc_get_product() returns the same objects with or
+	 * without it, it just no longer queries once per product.
+	 *
+	 * @param int[] $ids Product / variation ids.
+	 * @return void
+	 */
+	private function prime_product_caches( array $ids ): void {
+		$ids = array_values( array_unique( array_filter( array_map( 'intval', $ids ) ) ) );
+
+		foreach ( array_chunk( $ids, 200 ) as $chunk ) {
+			_prime_post_caches( $chunk, true, true );
+		}
 	}
 
 	/**

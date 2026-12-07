@@ -411,8 +411,22 @@ class Spend_Handler {
 			}
 		}
 		if ( '' !== (string) $order->get_meta( self::META_SPEND_ID, true ) ) {
-			// Released earlier: never replay a used key (consume() would return the
-			// released row with created=false and spend nothing).
+			// Released earlier. Credit that expired while this order held it never
+			// came back, but it did pay for the order: take only the rest, never
+			// the customer's other credit for that part again.
+			$expired = $this->expired_while_held( $order );
+			if ( $expired > Money::EPSILON ) {
+				$amount = round( $amount - $expired, 4 );
+				if ( $amount <= Money::EPSILON ) {
+					$order->update_meta_data( self::META_APPLIED, wc_format_decimal( $fee, wc_get_price_decimals() ) );
+					$order->add_order_note( __( 'The rewards credit this order was paid with expired while the order held it, so no credit is taken again.', 'storedash' ) );
+					$order->save();
+					return;
+				}
+			}
+
+			// Never replay a used key (consume() would return the released row
+			// with created=false and spend nothing).
 			$idem_key = 'spend:' . $order->get_id() . ':' . ( $this->spend_attempts( $order ) + 1 );
 		}
 
@@ -699,6 +713,30 @@ class Spend_Handler {
 			}
 			$meta   = json_decode( (string) $row->meta, true );
 			$total += is_array( $meta ) && isset( $meta['cap'] ) ? (float) $meta['cap'] : (float) $row->amount;
+		}
+		return round( $total, 4 );
+	}
+
+	/**
+	 * Credit this order spent that expired while the order held it, so its
+	 * releases could not give it back (`expired_skipped` on the release rows
+	 * `release:{order_id}[:n]`, summed over every spend attempt).
+	 *
+	 * @param \WC_Order $order Order.
+	 * @return float
+	 */
+	protected function expired_while_held( \WC_Order $order ): float {
+		$total    = 0.0;
+		$attempts = $this->spend_attempts( $order );
+		for ( $i = 1; $i <= $attempts; $i++ ) {
+			$row = $this->ledger->find_by_idem( 'release:' . $order->get_id() . ( $i > 1 ? ':' . $i : '' ) );
+			if ( ! $row ) {
+				continue;
+			}
+			$meta = json_decode( (string) $row->meta, true );
+			if ( is_array( $meta ) && isset( $meta['expired_skipped'] ) ) {
+				$total += (float) $meta['expired_skipped'];
+			}
 		}
 		return round( $total, 4 );
 	}

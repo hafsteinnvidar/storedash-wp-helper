@@ -106,19 +106,126 @@ class StoreDash_Bootstrap {
 			return; // Already up to date
 		}
 
-		// Load the activator and run table creation
-		require_once STOREDASH_PATH . 'inc/core/class-storedash-activator.php';
-		StoreDash_Activator::activate();
+		// After a plugin update every request sees the old version until the first
+		// one finishes, and each would run the whole upgrade itself (concurrent
+		// dbDelta / ALTER). Let one request do it while the others wait their turn.
+		// The lock only ever saves work: when it cannot be taken, the upgrade runs
+		// anyway, exactly as it did before the lock existed.
+		$locked = $this->acquire_schema_upgrade_lock();
 
-		// Clean up the removed webhook logs feature on existing installs.
-		$this->drop_webhook_logs_table();
+		try {
+			// Another request finished the upgrade while this one waited.
+			if ( $locked && $this->schema_version_is_stamped( $current_version ) ) {
+				return;
+			}
 
-		// Update the schema version
-		update_option( 'storedash_db_schema_version', $current_version, false );
+			// Load the activator and run table creation
+			require_once STOREDASH_PATH . 'inc/core/class-storedash-activator.php';
+			StoreDash_Activator::activate();
+
+			// Clean up the removed webhook logs feature on existing installs.
+			$this->drop_webhook_logs_table();
+
+			// Update the schema version
+			update_option( 'storedash_db_schema_version', $current_version, false );
+		} finally {
+			if ( $locked ) {
+				$this->release_schema_upgrade_lock();
+			}
+		}
 
 		if ( class_exists( 'StoreDash_Helpers' ) ) {
 			StoreDash_Helpers::debug_log( 'Database schema upgraded to version ' . $current_version );
 		}
+	}
+
+	/**
+	 * Seconds a request waits for another request's schema upgrade to finish
+	 * before running the upgrade itself.
+	 */
+	const SCHEMA_UPGRADE_LOCK_WAIT = 10;
+
+	/**
+	 * Name of the MySQL named lock that serializes schema upgrades.
+	 *
+	 * Named locks are server-wide and limited to 64 characters, so the name is
+	 * scoped to this database and table prefix (one lock per site).
+	 *
+	 * @return string
+	 */
+	private function schema_upgrade_lock_name(): string {
+		global $wpdb;
+
+		return 'storedash_schema_' . md5( ( defined( 'DB_NAME' ) ? DB_NAME : '' ) . '|' . $wpdb->prefix );
+	}
+
+	/**
+	 * Take the schema-upgrade lock, waiting briefly for a request that holds it.
+	 *
+	 * A MySQL named lock (GET_LOCK) rather than an option or a transient: it is
+	 * atomic, needs no object cache, and the server frees it when the holder's
+	 * connection closes — so a request that dies mid-upgrade cannot leave a
+	 * stale lock that keeps a store on the old schema.
+	 *
+	 * @return bool True only when this request holds the lock. False on timeout,
+	 *              on a database that has no named locks, and on any error — the
+	 *              caller then runs the upgrade unlocked.
+	 */
+	private function acquire_schema_upgrade_lock(): bool {
+		global $wpdb;
+
+		$acquired = null;
+		try {
+			$suppress = $wpdb->suppress_errors( true );
+			try {
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- advisory lock, no data read.
+				$acquired = $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, %d)', $this->schema_upgrade_lock_name(), self::SCHEMA_UPGRADE_LOCK_WAIT ) );
+			} finally {
+				$wpdb->suppress_errors( $suppress );
+			}
+		} catch ( \Throwable $e ) {
+			return false;
+		}
+
+		return '1' === (string) $acquired;
+	}
+
+	/**
+	 * Release the schema-upgrade lock taken by acquire_schema_upgrade_lock().
+	 */
+	private function release_schema_upgrade_lock(): void {
+		global $wpdb;
+
+		try {
+			$suppress = $wpdb->suppress_errors( true );
+			try {
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- advisory lock, no data read.
+				$wpdb->get_var( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $this->schema_upgrade_lock_name() ) );
+			} finally {
+				$wpdb->suppress_errors( $suppress );
+			}
+		} catch ( \Throwable $e ) {
+			// MySQL frees the lock when this request's connection closes.
+			return;
+		}
+	}
+
+	/**
+	 * Whether the options row already holds the current schema version.
+	 *
+	 * Reads the row directly: get_option() would answer from this request's own
+	 * cache, filled before it waited for the lock.
+	 *
+	 * @param string $current_version Schema version this plugin build expects.
+	 * @return bool
+	 */
+	private function schema_version_is_stamped( string $current_version ): bool {
+		global $wpdb;
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- must bypass the option cache, see above.
+		$stored = $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s LIMIT 1", 'storedash_db_schema_version' ) );
+
+		return is_string( $stored ) && version_compare( $stored, $current_version, '>=' );
 	}
 
 	/**
@@ -275,9 +382,6 @@ class StoreDash_Bootstrap {
 		require_once STOREDASH_PATH . 'inc/services/class-product-status-support.php';
 		StoreDash_Product_Status_Support::instance();
 
-		// Module loader
-		require_once STOREDASH_PATH . 'inc/modules/class-module-loader.php';
-
 		// Elementor widgets
 		if ( did_action( 'elementor/loaded' ) ) {
 			require_once STOREDASH_PATH . 'inc/widgets/class-widgets-manager.php';
@@ -327,14 +431,6 @@ class StoreDash_Bootstrap {
 				StoreDash_Integration_Registry::init();
 			} else {
 				StoreDash_Helpers::log_message( 'StoreDash_Integration_Registry class not found', 'error' );
-			}
-
-			// Initialize module loader
-			if ( class_exists( 'StoreDash_Module_Loader' ) ) {
-				StoreDash_Module_Loader::instance();
-			} else {
-				StoreDash_Helpers::log_message( 'StoreDash_Module_Loader class not found', 'error' );
-				return;
 			}
 
 			// Initialize setup

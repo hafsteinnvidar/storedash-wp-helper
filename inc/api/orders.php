@@ -119,12 +119,15 @@ class StoreDash_API_Orders {
 		$order_ids = $request->get_param( 'order_ids' );
 		$notes     = array();
 
-		// Batch-validate all order IDs with a single query instead of N wc_get_order() calls
+		// Batch-validate all order IDs with a single query instead of N wc_get_order() calls.
+		// The id list must go in `post__in`: it is the only id filter both order
+		// stores honour (HPOS remaps it to `id`, post storage passes it to WP_Query).
+		// `include` is ignored by both, which returned the newest N orders instead.
 		$valid_orders    = wc_get_orders(
 			array(
-				'include' => $order_ids,
-				'limit'   => count( $order_ids ),
-				'return'  => 'ids',
+				'post__in' => $order_ids,
+				'limit'    => count( $order_ids ),
+				'return'   => 'ids',
 			)
 		);
 		$valid_order_ids = array_flip( $valid_orders );

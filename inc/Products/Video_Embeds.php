@@ -53,6 +53,13 @@ class Video_Embeds {
 	);
 
 	/**
+	 * Characters that separate attributes inside an HTML tag.
+	 *
+	 * @var string
+	 */
+	const TAG_WHITESPACE = " \t\n\f\r";
+
+	/**
 	 * Register the WooCommerce REST hooks.
 	 */
 	public function init(): void {
@@ -133,8 +140,10 @@ class Video_Embeds {
 		$result = preg_replace_callback(
 			'#<iframe\b[^>]*>.*?</iframe>|<iframe\b[^>]*>#is',
 			static function ( array $match ): string {
-				if ( preg_match( '/\ssrc\s*=\s*(["\'])(.*?)\1/i', $match[0], $src )
-					&& self::is_allowed_video_src( html_entity_decode( $src[2], ENT_QUOTES ) ) ) {
+				$src = self::iframe_src( $match[0] );
+				// As before, a src value that spans lines is not trusted.
+				if ( null !== $src && false === strpos( $src, "\n" )
+					&& self::is_allowed_video_src( html_entity_decode( $src, ENT_QUOTES ) ) ) {
 					return $match[0];
 				}
 				return '';
@@ -146,14 +155,102 @@ class Video_Embeds {
 	}
 
 	/**
+	 * The raw value of an iframe's `src` attribute, or null when it has none.
+	 *
+	 * Walks the opening tag's attributes in order, the way a browser does, and
+	 * consumes every quoted value whole. Text that only looks like ` src="…"`
+	 * (inside another attribute's value such as `title`, or in the iframe's
+	 * content) is therefore never taken for the src. Before WordPress 7.0 kses
+	 * copies such attribute values through unescaped, so a search over the
+	 * whole tag could be pointed at a decoy URL.
+	 *
+	 * The first `src` decides, as in browsers. It must be quoted — kses always
+	 * quotes — so an unquoted or valueless src yields null, and so does a tag
+	 * that does not close cleanly (an unterminated quote).
+	 *
+	 * @param string $element Markup that starts with `<iframe`.
+	 * @return string|null Still entity-encoded src value.
+	 */
+	private static function iframe_src( string $element ): ?string {
+		$length = strlen( $element );
+		$at     = 7; // Past `<iframe`.
+		$src    = null;
+
+		while ( $at < $length ) {
+			// Between attributes: whitespace and stray slashes.
+			$at += strspn( $element, self::TAG_WHITESPACE . '/', $at );
+			if ( $at >= $length ) {
+				break;
+			}
+			if ( '>' === $element[ $at ] ) {
+				// End of the opening tag: the whole tag was well-formed.
+				return $src;
+			}
+
+			// Attribute name: runs to whitespace, `/`, `>` or `=` (a leading `=` is part of it).
+			$name_start = $at;
+			$at        += 1 + strcspn( $element, self::TAG_WHITESPACE . '/>=', $at + 1 );
+			$is_src     = null === $src && 'src' === strtolower( substr( $element, $name_start, $at - $name_start ) );
+
+			$at += strspn( $element, self::TAG_WHITESPACE, $at );
+			if ( $at >= $length || '=' !== $element[ $at ] ) {
+				// Valueless attribute.
+				if ( $is_src ) {
+					return null;
+				}
+				continue;
+			}
+
+			$at += 1 + strspn( $element, self::TAG_WHITESPACE, $at + 1 );
+			if ( $at >= $length ) {
+				break;
+			}
+
+			$quote = $element[ $at ];
+			if ( '"' !== $quote && "'" !== $quote ) {
+				// Unquoted value: runs to whitespace or `>`.
+				if ( $is_src ) {
+					return null;
+				}
+				$at += strcspn( $element, self::TAG_WHITESPACE . '>', $at );
+				continue;
+			}
+
+			$end = strpos( $element, $quote, $at + 1 );
+			if ( false === $end ) {
+				break;
+			}
+			if ( $is_src ) {
+				$src = substr( $element, $at + 1, $end - $at - 1 );
+			}
+			$at = $end + 1;
+		}
+
+		// The tag never closed.
+		return null;
+	}
+
+	/**
 	 * Whether a URL is an https YouTube/Vimeo embed player URL.
 	 *
 	 * @param string $src Iframe src.
 	 * @return bool
 	 */
 	public static function is_allowed_video_src( string $src ): bool {
+		// A browser reads `\` in a URL as `/`, PHP does not, so the two can
+		// disagree about which host a URL names. No real embed URL has one.
+		if ( false !== strpos( $src, '\\' ) ) {
+			return false;
+		}
+
 		$parts = wp_parse_url( trim( $src ) );
 		if ( ! is_array( $parts ) || 'https' !== strtolower( $parts['scheme'] ?? '' ) ) {
+			return false;
+		}
+
+		// No login part (`user:pass@host`): it is never needed for an embed and
+		// is the usual way to dress another host up as a trusted one.
+		if ( isset( $parts['user'] ) || isset( $parts['pass'] ) ) {
 			return false;
 		}
 

@@ -22,8 +22,9 @@
  *
  * Credit belongs to the account: shopper paths (credit/me, cart state,
  * checkout reserve) read and consume through the `*_for_user()` variants,
- * which select rows by `user_id`. The email-keyed variants stay for the
- * merchant routes (`credit/balance?email=`, adjust by email) and the feed.
+ * which select rows by `user_id`. The email-keyed reads stay only for the
+ * merchant view (`credit/balance?email=`) and the feed; a merchant adjust
+ * resolves the email to its account and uses consume_for_user().
  * `customer_key` is still written on every row (merchant views, webhooks,
  * Supabase mirror) and follows account email changes via rekey_user().
  *
@@ -243,16 +244,6 @@ class Ledger {
 	}
 
 	/**
-	 * Soonest-expiring open credit of an account.
-	 *
-	 * @param int $user_id WordPress user id.
-	 * @return array|null { amount: float, at: string (UTC MySQL) } or null.
-	 */
-	public function expiring_next_for_user( int $user_id ) {
-		return $this->first_expiring( $this->open_rows_for_user( $user_id ) );
-	}
-
-	/**
 	 * Open credit rows of an account, FIFO order.
 	 *
 	 * @param int $user_id WordPress user id.
@@ -387,10 +378,17 @@ class Ledger {
 	}
 
 	/**
-	 * Consume credit FIFO (spend at checkout, or a negative manual adjustment).
+	 * Consume credit FIFO by email (customer key), whoever the rows belong to.
+	 *
+	 * No production caller: checkout spends and merchant adjusts go through
+	 * consume_for_user(). This variant also takes rows with no user id (unclaimed
+	 * guest credit under the same email), which the accounts-only rule forbids
+	 * for any shopper or merchant spend — never build a spend path on it.
 	 *
 	 * Runs inside a transaction with the open rows locked (SELECT … FOR UPDATE),
 	 * so two concurrent checkouts cannot both spend the same credit.
+	 *
+	 * @internal Tests only; use consume_for_user().
 	 *
 	 * @param string $customer_key Customer key.
 	 * @param float  $amount       Positive amount to consume.
@@ -521,6 +519,12 @@ class Ledger {
 	 * release marks the spend released (and its row meta `final`) only once
 	 * everything it took is back.
 	 *
+	 * A full release that could not restore credit because it expired while
+	 * the order held it records that amount in its row meta
+	 * (`expired_skipped`, absent when nothing expired; under a cap only the
+	 * part of the cap expiry ate). That credit did pay for the order, so a
+	 * later re-reserve for the same order must not take it again.
+	 *
 	 * @param int        $order_id Order id.
 	 * @param string     $idem_key Idempotency key (release:{order_id}[:n], release_refund:{refund_id}).
 	 * @param array      $args     user_id, note.
@@ -553,6 +557,7 @@ class Ledger {
 			$restored = 0.0;
 			$per_row  = array();
 			$clawed   = array();
+			$expired  = 0.0;
 			$cap_left = null === $cap ? null : round( max( 0.0, $cap ), 4 );
 			$now      = $this->now();
 
@@ -569,6 +574,7 @@ class Ledger {
 					continue;
 				}
 				if ( ! empty( $earn->expires_at ) && $earn->expires_at <= $now ) {
+					$expired += $held;
 					continue; // Expired meanwhile — cannot come back.
 				}
 				$give = null === $cap_left ? $held : round( min( $held, $cap_left ), 4 );
@@ -613,6 +619,12 @@ class Ledger {
 			}
 			if ( ! empty( $clawed ) ) {
 				$meta['clawed_on_release'] = $clawed;
+			}
+			// Full release only: what expiry kept from coming back (capped at the
+			// part of the cap no live row filled).
+			$expired = null === $cap_left ? round( $expired, 4 ) : round( min( $expired, $cap_left ), 4 );
+			if ( ! $partial && $expired > Money::EPSILON ) {
+				$meta['expired_skipped'] = $expired;
 			}
 			if ( $partial ) {
 				$meta['partial'] = true;
@@ -1245,6 +1257,11 @@ class Ledger {
 				$now
 			)
 		);
+		if ( $lock && '' !== (string) $wpdb->last_error ) {
+			// Failed locking read (deadlock / lock wait timeout): an empty result
+			// here is not "no rows". Stop so the caller rolls back (CI-94).
+			throw new \RuntimeException( (string) $wpdb->last_error ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- DB error text; caught inside the ledger and logged / returned as WP_Error, never echoed as HTML.
+		}
 		return is_array( $rows ) ? $rows : array();
 	}
 
@@ -1292,6 +1309,11 @@ class Ledger {
 				$now
 			)
 		);
+		if ( $lock && '' !== (string) $wpdb->last_error ) {
+			// Failed locking read (deadlock / lock wait timeout): an empty result
+			// here is not "no rows". Stop so the caller rolls back (CI-94).
+			throw new \RuntimeException( (string) $wpdb->last_error ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- DB error text; caught inside the ledger and logged / returned as WP_Error, never echoed as HTML.
+		}
 		return is_array( $rows ) ? $rows : array();
 	}
 
@@ -1356,6 +1378,11 @@ class Ledger {
 				$key
 			)
 		);
+		if ( $lock && '' !== (string) $wpdb->last_error ) {
+			// Failed locking read (deadlock / lock wait timeout): an empty result
+			// here is not "no rows". Stop so the caller rolls back (CI-94).
+			throw new \RuntimeException( (string) $wpdb->last_error ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- DB error text; caught inside the ledger and logged / returned as WP_Error, never echoed as HTML.
+		}
 		return is_array( $rows ) ? $rows : array();
 	}
 

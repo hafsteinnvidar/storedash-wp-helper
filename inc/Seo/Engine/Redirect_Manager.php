@@ -763,6 +763,8 @@ class Redirect_Manager {
 	 * URL, so an auto row whose source is that URL is dropped (e.g. the
 	 * trash redirect of an old product whose slug a new product now uses —
 	 * the matcher runs before WP resolves the request and would hijack it).
+	 * Its own slug-change rows that no longer target that URL (re-pointed to
+	 * the category while it sat in the trash) are pointed back at it.
 	 * Merchant rows are left alone (Storedash owns them).
 	 *
 	 * @param int      $post_id Post ID.
@@ -779,9 +781,29 @@ class Redirect_Manager {
 		if ( '' === $path || '/' === $path ) {
 			return;
 		}
-		$rows = $this->rows();
+		$rows    = $this->rows();
+		$changed = false;
 		if ( isset( $rows[ $path ] ) && is_array( $rows[ $path ] ) && ! empty( $rows[ $path ]['auto'] ) ) {
 			unset( $rows[ $path ] );
+			$changed = true;
+		}
+		// Trashing a product re-points its slug-change rows to the category (no chain
+		// through the trashed URL). It is live again: point them back at it. Skipped
+		// when a merchant row redirects the live path (would chain / loop).
+		if ( ! isset( $rows[ $path ] ) ) {
+			$live = trim( $this->permalink( (int) $post_id ) );
+			foreach ( $rows as $source => $row ) {
+				if ( ! is_array( $row ) || empty( $row['auto'] ) || ! isset( $row['reason'], $row['post_id'], $row['target_url'] ) ) {
+					continue;
+				}
+				if ( 'slug' !== $row['reason'] || (int) $row['post_id'] !== (int) $post_id || self::normalize_path( (string) $row['target_url'] ) === $path ) {
+					continue;
+				}
+				$rows[ $source ]['target_url'] = $live;
+				$changed                       = true;
+			}
+		}
+		if ( $changed ) {
 			$this->save_rows( $rows );
 		}
 	}

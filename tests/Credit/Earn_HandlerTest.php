@@ -269,4 +269,147 @@ class Earn_HandlerTest extends TestCase {
 		$expires = strtotime( $result['row']->expires_at . ' UTC' );
 		$this->assertStringContainsString( ', expires ' . gmdate( 'Y-m-d H', $expires + 12 * 3600 ), end( $order->notes ) );
 	}
+
+	// --- Status gate: which hook earns (on_status / on_payment_complete) ----
+
+	/** Account order of 100 (10% rule = 10 credit) placed after the enable date. */
+	private static function account_order( int $id, string $status ): Credit_Test_Order {
+		$order              = self::order( $id, 100.0, array( 100 ) );
+		$order->status      = $status;
+		$order->customer_id = 42;
+		return $order;
+	}
+
+	private static function earn_on( string $status ): void {
+		$GLOBALS['__seo_options'][ Settings::OPTION ]['earn_on_status'] = $status;
+	}
+
+	/**
+	 * Fire a hook the way WooCommerce does: with the order id, resolved
+	 * through wc_get_order() (bootstrap stub reads `__test_wc_order`).
+	 */
+	private function fire( string $method, Credit_Test_Order $order ): void {
+		$GLOBALS['__test_wc_order'] = $order;
+		try {
+			$this->handler()->$method( $order->id );
+		} finally {
+			$GLOBALS['__test_wc_order'] = null;
+		}
+	}
+
+	private function assert_earned_once( Credit_Test_Order $order, string $why ): void {
+		$row = $this->ledger->find_by_idem( 'earn:' . $order->id );
+		$this->assertNotNull( $row, $why );
+		$this->assertEquals( 10.0, (float) $row->amount, $why );
+		$this->assertCount( 1, $this->ledger->rows, $why );
+		$this->assertSame( (int) $row->id, $order->get_meta( Earn_Handler::META_EARNED_ID ), $why );
+	}
+
+	private function assert_earned_nothing( Credit_Test_Order $order, string $why ): void {
+		$this->assertCount( 0, $this->ledger->rows, $why );
+		$this->assertSame( '', (string) $order->get_meta( Earn_Handler::META_EARNED ), $why );
+		$this->assertSame( array(), $order->notes, $why );
+	}
+
+	public function test_gate_earn_on_completed_ignores_the_processing_hook(): void {
+		$order = self::account_order( 910, 'processing' );
+
+		$this->fire( 'on_status', $order );
+
+		$this->assert_earned_nothing( $order, 'merchant chose completed: no credit before fulfilment' );
+	}
+
+	public function test_gate_earn_on_completed_earns_when_the_order_completes(): void {
+		$order = self::account_order( 911, 'processing' );
+		$this->fire( 'on_status', $order );
+		$this->assert_earned_nothing( $order, 'still processing' );
+
+		$order->status = 'completed';
+		$this->fire( 'on_status', $order );
+
+		$this->assert_earned_once( $order, 'completed hook earns' );
+	}
+
+	public function test_gate_earn_on_processing_earns_at_processing(): void {
+		self::earn_on( 'processing' );
+		$order = self::account_order( 912, 'processing' );
+
+		$this->fire( 'on_status', $order );
+
+		$this->assert_earned_once( $order, 'processing hook earns' );
+	}
+
+	public function test_gate_earn_on_processing_also_earns_an_order_that_goes_straight_to_completed(): void {
+		self::earn_on( 'processing' );
+		$order = self::account_order( 913, 'completed' ); // Never passed through processing.
+
+		$this->fire( 'on_status', $order );
+
+		$this->assert_earned_once( $order, 'completed counts when the setting is processing' );
+	}
+
+	public function test_gate_processing_then_completed_earns_only_once(): void {
+		self::earn_on( 'processing' );
+		$order = self::account_order( 914, 'processing' );
+
+		$this->fire( 'on_payment_complete', $order );
+		$this->fire( 'on_status', $order );
+		$order->status = 'completed';
+		$this->fire( 'on_status', $order );
+
+		$this->assert_earned_once( $order, 'three hooks, one earn row' );
+	}
+
+	public function test_gate_other_statuses_never_earn_through_the_status_hook(): void {
+		foreach ( array( 'completed', 'processing' ) as $setting ) {
+			self::earn_on( $setting );
+			foreach ( array( 'pending', 'on-hold', 'failed', 'cancelled', 'refunded' ) as $status ) {
+				$order = self::account_order( 915, $status );
+				$this->fire( 'on_status', $order );
+				$this->assert_earned_nothing( $order, "setting {$setting}, status {$status}" );
+			}
+		}
+	}
+
+	public function test_gate_payment_complete_does_nothing_when_earning_on_completed(): void {
+		foreach ( array( 'processing', 'completed' ) as $status ) {
+			$order = self::account_order( 916, $status );
+
+			$this->fire( 'on_payment_complete', $order );
+
+			$this->assert_earned_nothing( $order, "payment complete, status {$status}: the completed hook earns, not this one" );
+		}
+	}
+
+	public function test_gate_payment_complete_earns_when_earning_on_processing(): void {
+		self::earn_on( 'processing' );
+		$order = self::account_order( 917, 'processing' );
+
+		$this->fire( 'on_payment_complete', $order );
+
+		$this->assert_earned_once( $order, 'paid order earns' );
+	}
+
+	public function test_gate_hooks_ignore_an_id_that_is_not_an_order(): void {
+		self::earn_on( 'processing' );
+		$handler = $this->handler();
+
+		$handler->on_status( 999 ); // wc_get_order() gives false.
+		$handler->on_payment_complete( 999 );
+
+		$this->assertCount( 0, $this->ledger->rows );
+	}
+
+	public function test_gate_guest_order_earns_nothing_through_either_hook(): void {
+		self::earn_on( 'processing' );
+		$order              = self::account_order( 918, 'processing' );
+		$order->customer_id = 0;
+
+		$this->fire( 'on_status', $order );
+		$this->fire( 'on_payment_complete', $order );
+
+		$this->assertCount( 0, $this->ledger->rows, 'guests never earn' );
+		$this->assertSame( '', (string) $order->get_meta( Earn_Handler::META_EARNED ) );
+		$this->assertSame( array( 'No rewards credit: guest order.' ), $order->notes, 'noted once' );
+	}
 }

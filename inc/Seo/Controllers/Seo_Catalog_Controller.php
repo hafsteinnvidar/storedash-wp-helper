@@ -4,7 +4,8 @@
  * linked from /llms.txt (plan §5 B5).
  *
  * One product per line: `name | price currency | availability | permalink`.
- * Published, catalog-visible, password-free, non-variation products ordered
+ * Published, catalog-visible (WC visibility "Shop and search results" or
+ * "Shop only"), password-free, non-variation products ordered
  * by ID; 500 per page (`?page=N`, ≤ 10,000), `X-Total-Count` +
  * `Link: <…?token=…&page=N+1>; rel="next"` headers. 404 unless the module and
  * `llms_txt_enabled` are on AND `?token=` equals option
@@ -402,7 +403,7 @@ class Seo_Catalog_Controller {
 			array(
 				'status'     => 'publish',
 				'type'       => array( 'simple', 'variable', 'grouped', 'external' ),
-				'visibility' => 'visible',
+				'visibility' => 'catalog', // Shop listing: "Shop and search results" + "Shop only".
 				'limit'      => $per_page,
 				'page'       => $page,
 				'orderby'    => 'ID',

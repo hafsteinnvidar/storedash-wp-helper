@@ -34,10 +34,17 @@ class Store_API_IntegrationTest extends TestCase {
 	 * Instance without the constructor (which registers Store API endpoint
 	 * data and REST filters we don't want in unit tests).
 	 *
+	 * Starts with this file's own empty doubles (no active rules). Without
+	 * them cart_data_callback() lazily builds a real Discount_DB_Handler,
+	 * which reads $wpdb — the cart-level tests then only passed when another
+	 * test file had left a fake $wpdb behind. Tests that need rules call
+	 * with_fakes() again and replace these.
+	 *
 	 * @return Store_API_Integration
 	 */
 	private function make_integration() {
-		return ( new ReflectionClass( Store_API_Integration::class ) )->newInstanceWithoutConstructor();
+		$integration = ( new ReflectionClass( Store_API_Integration::class ) )->newInstanceWithoutConstructor();
+		return $this->with_fakes( $integration, array() );
 	}
 
 	/**

@@ -91,6 +91,10 @@ class Dropp_Order_Meta_PayloadTest extends TestCase {
 				$this->consignment( array( 'barcode' => 'DRREADY', 'dropp_order_id' => 'r-1', 'status' => 'ready' ) ),
 				$this->consignment( array( 'barcode' => 'DRERROR', 'dropp_order_id' => 'e-1', 'status' => 'error' ) ),
 				$this->consignment( array( 'barcode' => 'DROVER', 'dropp_order_id' => 'o-1', 'status' => 'overweight' ) ),
+				// 'cancelled' is wider than the Dropp plugin's own list on purpose: a
+				// cancelled parcel is not a shipment, and a re-booking must not be
+				// skipped as "already exists".
+				$this->consignment( array( 'barcode' => 'DRCANC', 'dropp_order_id' => 'c-1', 'status' => 'cancelled' ) ),
 				$this->consignment( array( 'barcode' => 'DROK', 'dropp_order_id' => 'b-1', 'status' => 'initial' ) ),
 			)
 		);
@@ -98,6 +102,7 @@ class Dropp_Order_Meta_PayloadTest extends TestCase {
 		$this->assertCount( 1, $payload );
 		$this->assertSame( 'DROK', $payload[0]['barcode'] );
 		$this->assertSame( 'initial', $payload[0]['status'] );
+		$this->assertContains( 'cancelled', StoreDash_Dropp_Order_Meta::NON_BOOKED_STATUSES );
 	}
 
 	public function test_skips_consignment_with_no_barcode_and_no_order_id(): void {

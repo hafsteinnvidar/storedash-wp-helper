@@ -138,12 +138,45 @@ class FBT_Placement {
 					'ajax_url' => admin_url( 'admin-ajax.php' ),
 					'nonce'    => wp_create_nonce( 'storedash_fbt_add_bundle' ),
 					'cart_url' => function_exists( 'wc_get_cart_url' ) ? wc_get_cart_url() : '',
+					'price'    => self::price_format(),
 					'strings'  => array(
-						'error_general' => __( 'Could not add to cart. Please try again.', 'storedash' ),
+						'error_general'  => __( 'Could not add to cart. Please try again.', 'storedash' ),
+						'choose_options' => __( 'Please choose product options before adding to cart.', 'storedash' ),
+						'partial'        => __( 'Some items could not be added to your cart.', 'storedash' ),
 					),
 				)
 			);
 		}
+	}
+
+	/**
+	 * WooCommerce's price format for the widget script, so the totals it
+	 * recomputes on checkbox change read exactly like `wc_price()` output.
+	 *
+	 * Keys match what `assets/js/fbt-widget.js` formatPrice() reads;
+	 * `price_format` uses `%s` (symbol) / `%v` (value). `wp_localize_script`
+	 * only entity-decodes top-level strings, so the symbol (`&#36;`, `&euro;`),
+	 * the format (`&nbsp;`) and the separators (merchants store `&nbsp;` as a
+	 * thousand separator) are decoded here — the script inserts them as text.
+	 *
+	 * @return array<string,mixed>|null Null when WooCommerce's helpers are unavailable.
+	 */
+	private static function price_format() {
+		if ( ! function_exists( 'get_woocommerce_price_format' ) || ! function_exists( 'get_woocommerce_currency_symbol' ) ) {
+			return null;
+		}
+
+		return array(
+			'decimals'           => (int) wc_get_price_decimals(),
+			'decimal_separator'  => html_entity_decode( (string) wc_get_price_decimal_separator(), ENT_QUOTES, 'UTF-8' ),
+			'thousand_separator' => html_entity_decode( (string) wc_get_price_thousand_separator(), ENT_QUOTES, 'UTF-8' ),
+			'currency_symbol'    => html_entity_decode( (string) get_woocommerce_currency_symbol(), ENT_QUOTES, 'UTF-8' ),
+			'price_format'       => html_entity_decode(
+				str_replace( array( '%1$s', '%2$s' ), array( '%s', '%v' ), (string) get_woocommerce_price_format() ),
+				ENT_QUOTES,
+				'UTF-8'
+			),
+		);
 	}
 
 	/**

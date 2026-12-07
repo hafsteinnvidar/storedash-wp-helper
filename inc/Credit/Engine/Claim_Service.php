@@ -192,7 +192,7 @@ class Claim_Service {
 			return null;
 		}
 
-		$estimate = $this->estimate( $email );
+		$estimate = $this->estimate( $email, $user_id );
 		if ( $estimate['order_count'] <= 0 ) {
 			return null;
 		}
@@ -282,15 +282,20 @@ class Claim_Service {
 	 * What claiming would give this email (no writes). Orders that would earn
 	 * nothing (no rule matches, excluded products) are left out of the count.
 	 *
-	 * @param string $email Customer key.
+	 * The orders are still guest orders here; claim() links each to the account
+	 * before it earns. Pass that account so rules gated on the customer (role,
+	 * first order) match the same way in both.
+	 *
+	 * @param string $email   Customer key.
+	 * @param int    $user_id Account the orders would be linked to (0 = score them as guest orders).
 	 * @return array { order_count: int, amount: float, orders: \WC_Order[] }
 	 */
-	public function estimate( string $email ): array {
+	public function estimate( string $email, int $user_id = 0 ): array {
 		$settings = Settings::get();
 		$orders   = array();
 		$amount   = 0.0;
 		foreach ( $this->eligible_orders( $email ) as $order ) {
-			$calc = $this->earn->calculate( $order, $settings );
+			$calc = $this->earn->calculate( $order, $settings, $user_id );
 			if ( null === $calc ) {
 				continue;
 			}

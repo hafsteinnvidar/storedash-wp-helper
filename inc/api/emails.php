@@ -23,33 +23,11 @@ class StoreDash_API_Emails {
 	/**
 	 * Register the routes for emails API.
 	 *
-	 * @param array $namespaces Array of namespaces to register routes under (defaults to both legacy and modern).
+	 * `storedash/v1` is the only namespace; the old `woodash/v1` one was removed.
 	 */
-	public function register_routes( $namespaces = null ) {
-		// Default to both namespaces if not specified
-		if ( $namespaces === null ) {
-			$namespaces = array( 'storedash/v1' );
-		}
-
-		// Support single namespace for backward compatibility
-		if ( ! is_array( $namespaces ) ) {
-			$namespaces = array( $namespaces );
-		}
-
-		// Register routes under each namespace
-		foreach ( $namespaces as $namespace ) {
-			$this->register_routes_for_namespace( $namespace );
-		}
-	}
-
-	/**
-	 * Register routes for a specific namespace.
-	 *
-	 * @param string $namespace The namespace to register routes under.
-	 */
-	protected function register_routes_for_namespace( $namespace ) {
+	public function register_routes() {
 		register_rest_route(
-			$namespace,
+			$this->namespace,
 			'/' . $this->rest_base,
 			array(
 				array(

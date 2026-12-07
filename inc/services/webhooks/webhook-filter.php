@@ -21,11 +21,6 @@ class StoreDash_Webhook_Filter {
 	const STOREDASH_HEADER = 'X-StoreDash-Source';
 
 	/**
-	 * Option key to track active StoreDash operations
-	 */
-	const ACTIVE_OPS_OPTION = 'storedash_active_operations';
-
-	/**
 	 * Constructor
 	 */
 	public function __construct() {
@@ -123,7 +118,9 @@ class StoreDash_Webhook_Filter {
 		// real StoreDash request authenticates via a WooCommerce consumer key that
 		// carries this capability, while a public Store API checkout does not. This
 		// runs inside the authenticated callback, so current_user_can() is resolved.
-		if ( ! empty( $GLOBALS['storedash_request_active'] ) && current_user_can( 'manage_woocommerce' ) ) {
+		// Only StoreDash's own webhooks are an echo: the merchant's other webhooks
+		// (ERP, automation, fulfilment…) must still hear about the change.
+		if ( ! empty( $GLOBALS['storedash_request_active'] ) && current_user_can( 'manage_woocommerce' ) && $this->is_storedash_webhook( $webhook ) ) {
 			$topic      = $webhook->get_topic();
 			$webhook_id = $webhook->get_id();
 
@@ -151,9 +148,52 @@ class StoreDash_Webhook_Filter {
 	}
 
 	/**
+	 * Whether a webhook is one of StoreDash's own — the only ones whose echo is
+	 * suppressed.
+	 *
+	 * Deliberately broad and fail-safe: missing a StoreDash webhook means a sync
+	 * loop, while over-matching only keeps the previous behaviour (suppress). A
+	 * webhook counts as StoreDash's when ANY of these holds:
+	 *  - its delivery host cannot be read (nothing proves it is third-party);
+	 *  - its delivery host contains "storedash" (the webhook gateway, the app
+	 *    hosts older connections deliver to, platform-hosted StoreDash services);
+	 *  - its name starts with "StoreDash" or the legacy "WooDash" — the names
+	 *    StoreDash gives the webhooks it creates, which also covers dev/tunnel
+	 *    receivers on unrelated hosts;
+	 *  - a site opts its own receiver in via the
+	 *    `storedash_webhook_is_storedash_destination` filter (opt-in only: the
+	 *    filter cannot switch suppression off for the cases above).
+	 *
+	 * @param WC_Webhook $webhook The webhook about to be delivered.
+	 * @return bool
+	 */
+	private function is_storedash_webhook( $webhook ) {
+		$host = is_callable( array( $webhook, 'get_delivery_url' ) ) ? wp_parse_url( (string) $webhook->get_delivery_url(), PHP_URL_HOST ) : '';
+		$host = is_string( $host ) ? strtolower( $host ) : '';
+		if ( '' === $host ) {
+			return true;
+		}
+
+		$name = is_callable( array( $webhook, 'get_name' ) ) ? strtolower( trim( (string) $webhook->get_name() ) ) : '';
+
+		if ( false !== strpos( $host, 'storedash' ) || 0 === strpos( $name, 'storedash' ) || 0 === strpos( $name, 'woodash' ) ) {
+			return true;
+		}
+
+		return (bool) apply_filters( 'storedash_webhook_is_storedash_destination', false, $host, $webhook );
+	}
+
+	/**
 	 * Add debug information to webhook payload
 	 */
 	public function add_debug_to_payload( $payload, $resource, $resource_id, $webhook_id ) {
+		// StoreDash's own webhooks only: a merchant's other webhooks must receive
+		// exactly the payload WooCommerce built, debug mode or not.
+		$webhook = function_exists( 'wc_get_webhook' ) ? wc_get_webhook( $webhook_id ) : null;
+		if ( ! $webhook || ! $this->is_storedash_webhook( $webhook ) ) {
+			return $payload;
+		}
+
 		// Only registered when WP_DEBUG is true — no need to re-check
 		if ( ! empty( $GLOBALS['storedash_request_active'] ) ) {
 			$payload['_source']  = 'storedash';

@@ -26,7 +26,8 @@ class StoreDash_Deactivator {
 	public static function deactivate(): void {
 		// Clear cron jobs (both legacy and new names). woodash_sync_carts_batch is
 		// included so the removed Cart_Batch_Sync feature's orphaned 5-minute event is
-		// unscheduled on existing installs.
+		// unscheduled on existing installs. Keep this list identical to the one in
+		// uninstall.php (tests/Core/Cron_Cleanup_ListsTest.php compares them).
 		$cron_jobs = array(
 			'storedash_check_abandoned_carts',
 			'woodash_check_abandoned_carts',
@@ -35,9 +36,11 @@ class StoreDash_Deactivator {
 			'storedash_sync_discount_usage',
 			'woodash_sync_discount_usage',
 			'woodash_sync_carts_batch',
+			'storedash_sync_recommendation_tracking',
 			'woodash_purge_expired_carts',
 			'storedash_purge_customer_tokens',
 			'storedash_credit_expire',
+			'storedash_checkout_hourly_flush',
 			'storedash_seo_hourly_flush',
 			'storedash_update_check',
 		);
@@ -49,8 +52,15 @@ class StoreDash_Deactivator {
 		// Clear transient cache
 		wp_cache_delete( 'storedash_active_operations', 'storedash' );
 
-		// Flush rewrite rules
-		flush_rewrite_rules();
+		// Empty the stored rewrite rules instead of flushing them. This plugin is
+		// still loaded here, so a flush would rebuild the list from the rules it
+		// registered on init (headless checkout, sitemap) and save them straight
+		// back. An empty option makes WordPress rebuild the rules on the next
+		// request, when this plugin no longer adds any.
+		update_option( 'rewrite_rules', '' );
+
+		// Make a later reactivation register the headless-checkout rules again.
+		delete_option( 'storedash_headless_checkout_rewrite_flushed' );
 
 		// Log deactivation
 		if ( class_exists( 'StoreDash_Helpers' ) ) {

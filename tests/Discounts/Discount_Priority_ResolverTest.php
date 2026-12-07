@@ -279,7 +279,7 @@ class Discount_Priority_ResolverTest extends TestCase {
 
 		$this->assertSame(
 			PHP_INT_MAX,
-			$resolver->get_priority_ceiling( new WC_Product( 101 ) )
+			$resolver->get_priority_ceiling( new WC_Product( 101 ), 'cart' )
 		);
 	}
 
@@ -293,7 +293,7 @@ class Discount_Priority_ResolverTest extends TestCase {
 			array( $this->discount_with_conditions( 2, array( 'min_quantity' => 3 ) ) )
 		);
 
-		$this->assertSame( 2, $resolver->get_priority_ceiling( new WC_Product( 101 ) ) );
+		$this->assertSame( 2, $resolver->get_priority_ceiling( new WC_Product( 101 ), 'cart' ) );
 	}
 
 	/**
@@ -307,7 +307,7 @@ class Discount_Priority_ResolverTest extends TestCase {
 
 		$this->assertSame(
 			PHP_INT_MAX,
-			$resolver->get_priority_ceiling( new WC_Product( 101 ) )
+			$resolver->get_priority_ceiling( new WC_Product( 101 ), 'cart' )
 		);
 	}
 
@@ -329,13 +329,13 @@ class Discount_Priority_ResolverTest extends TestCase {
 		$resolver = $this->make_resolver(
 			array( $this->discount_with_conditions( 2, array( 'max_quantity' => 2 ) ) )
 		);
-		$this->assertSame( 2, $resolver->get_priority_ceiling( new WC_Product( 101 ) ) );
+		$this->assertSame( 2, $resolver->get_priority_ceiling( new WC_Product( 101 ), 'cart' ) );
 
 		// min_quantity=3: paid 2 < 3 → condition unmet → no ceiling.
 		$resolver = $this->make_resolver(
 			array( $this->discount_with_conditions( 2, array( 'min_quantity' => 3 ) ) )
 		);
-		$this->assertSame( PHP_INT_MAX, $resolver->get_priority_ceiling( new WC_Product( 102 ) ) );
+		$this->assertSame( PHP_INT_MAX, $resolver->get_priority_ceiling( new WC_Product( 102 ), 'cart' ) );
 	}
 
 	/**
@@ -395,7 +395,7 @@ class Discount_Priority_ResolverTest extends TestCase {
 
 		$this->assertSame(
 			PHP_INT_MAX,
-			$resolver->get_priority_ceiling( new WC_Product( 101 ) )
+			$resolver->get_priority_ceiling( new WC_Product( 101 ), 'cart' )
 		);
 	}
 
@@ -409,7 +409,7 @@ class Discount_Priority_ResolverTest extends TestCase {
 			array( $this->discount_with_conditions( 2, array( 'min_cart_total' => 100 ) ) )
 		);
 
-		$this->assertSame( 2, $resolver->get_priority_ceiling( new WC_Product( 101 ) ) );
+		$this->assertSame( 2, $resolver->get_priority_ceiling( new WC_Product( 101 ), 'cart' ) );
 	}
 
 	/**
@@ -423,7 +423,7 @@ class Discount_Priority_ResolverTest extends TestCase {
 
 		$this->assertSame(
 			PHP_INT_MAX,
-			$resolver->get_priority_ceiling( new WC_Product( 101 ) )
+			$resolver->get_priority_ceiling( new WC_Product( 101 ), 'cart' )
 		);
 	}
 
@@ -446,7 +446,7 @@ class Discount_Priority_ResolverTest extends TestCase {
 
 		$this->assertSame(
 			PHP_INT_MAX,
-			$resolver->get_priority_ceiling( new WC_Product( 101 ) )
+			$resolver->get_priority_ceiling( new WC_Product( 101 ), 'cart' )
 		);
 	}
 
@@ -466,7 +466,7 @@ class Discount_Priority_ResolverTest extends TestCase {
 			)
 		);
 
-		$this->assertSame( 2, $resolver->get_priority_ceiling( new WC_Product( 101 ) ) );
+		$this->assertSame( 2, $resolver->get_priority_ceiling( new WC_Product( 101 ), 'cart' ) );
 	}
 
 	/**
@@ -512,7 +512,7 @@ class Discount_Priority_ResolverTest extends TestCase {
 
 		$this->assertSame(
 			PHP_INT_MAX,
-			$resolver->get_priority_ceiling( new WC_Product( 101 ) )
+			$resolver->get_priority_ceiling( new WC_Product( 101 ), 'cart' )
 		);
 		$this->assertCount( 1, \StoreDash_Helpers::$logs );
 		$this->assertSame( 'error', \StoreDash_Helpers::$logs[0]['level'] );
@@ -529,7 +529,7 @@ class Discount_Priority_ResolverTest extends TestCase {
 
 		$this->assertSame(
 			PHP_INT_MAX,
-			$resolver->get_priority_ceiling( new WC_Product( 101 ) )
+			$resolver->get_priority_ceiling( new WC_Product( 101 ), 'cart' )
 		);
 		$this->assertCount( 1, \StoreDash_Helpers::$logs );
 	}
@@ -544,12 +544,12 @@ class Discount_Priority_ResolverTest extends TestCase {
 		$resolver = $this->make_resolver(
 			array( $this->discount_with_raw_conditions( 2, '' ) )
 		);
-		$this->assertSame( 2, $resolver->get_priority_ceiling( new WC_Product( 101 ) ) );
+		$this->assertSame( 2, $resolver->get_priority_ceiling( new WC_Product( 101 ), 'cart' ) );
 
 		$resolver_null = $this->make_resolver(
 			array( $this->discount_with_raw_conditions( 3, null ) )
 		);
-		$this->assertSame( 3, $resolver_null->get_priority_ceiling( new WC_Product( 202 ) ) );
+		$this->assertSame( 3, $resolver_null->get_priority_ceiling( new WC_Product( 202 ), 'cart' ) );
 
 		$this->assertCount( 0, \StoreDash_Helpers::$logs );
 	}

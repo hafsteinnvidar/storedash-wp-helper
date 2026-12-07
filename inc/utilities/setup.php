@@ -57,14 +57,19 @@ add_action(
 
 class StoreDash_Setup {
 	public function __construct() {
-		// Reduce memory usage during StoreDash sync requests.
-		// The StoreDash sync service (on its product-list calls) and the woo-dash
-		// app send X-StoreDash-Source: true. When detected, we disable WP object
-		// cache priming for WooCommerce product queries — this prevents
-		// batch-loading ALL products' meta/terms into the object cache at once,
-		// which is the primary cause of OOM on smaller servers. WooCommerce still
-		// fetches meta per-product as needed; it just won't duplicate everything
-		// into the object cache.
+		// Reduce memory usage during StoreDash requests.
+		// The StoreDash sync service and the woo-dash app send
+		// X-StoreDash-Source: true. When detected, we disable WP object cache
+		// priming for wc_get_products() / WC_Product_Query queries, so the meta
+		// and terms of every product in the result are not batch-loaded at once.
+		//
+		// SCOPE — this does NOT cover the sync's product lists. The filter below
+		// only runs inside WC_Product_Data_Store_CPT::get_wp_query_args()
+		// (wc_get_products()). `GET /wc/v3/products` builds its own WP_Query in
+		// WC_REST_CRUD_Controller::get_objects() and never applies it (its filter
+		// is `woocommerce_rest_product_object_query`). Do not move this there
+		// without a before/after memory measurement: with priming off each product
+		// still loads its own meta into the object cache, so it may only add queries.
 		add_filter( 'woocommerce_product_data_store_cpt_get_products_query', array( $this, 'optimize_sync_product_queries' ), 10, 2 );
 
 		// Debug logging hooks (only register in debug mode)
@@ -75,7 +80,8 @@ class StoreDash_Setup {
 	}
 
 	/**
-	 * Reduce PHP memory for product queries during sync.
+	 * Reduce PHP memory for wc_get_products() queries during StoreDash requests.
+	 * Not applied to `GET /wc/v3/products` lists — see the constructor note.
 	 *
 	 * WordPress normally batch-loads all post meta and term caches for every
 	 * product in a query result. For a per_page=50 request this means ALL 50
@@ -87,8 +93,8 @@ class StoreDash_Setup {
 	 * demand instead. Slightly more SQL queries, but dramatically lower peak
 	 * memory — the difference between OOM and success on smaller servers.
 	 *
-	 * Only applies when the request comes from the StoreDash sync service
-	 * (identified by X-StoreDash-Source header).
+	 * Only applies when the request comes from StoreDash (sync service or app,
+	 * identified by X-StoreDash-Source header).
 	 */
 	public function optimize_sync_product_queries( $wp_query_args, $query_vars ) {
 		if ( ! empty( $GLOBALS['storedash_request_active'] ) ) {

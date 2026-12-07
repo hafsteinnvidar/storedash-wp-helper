@@ -23,6 +23,8 @@ use StoreDash\Discounts\Sync\Discount_DB_Handler;
  */
 class Quantity_Discount_Rule {
 
+	use Trait_Sale_Check;
+
 	/**
 	 * DB handler instance.
 	 *
@@ -155,12 +157,41 @@ class Quantity_Discount_Rule {
 			// Show original price with strikethrough and new price (like regular sale prices)
 			$price = sprintf(
 				'<del>%s</del> <ins>%s</ins>',
-				wp_kses_post( wc_price( $discount_info['original_price'] ) ),
-				wp_kses_post( wc_price( $discount_info['discounted_price'] ) )
+				wp_kses_post( wc_price( $this->cart_display_price( $cart_item, $discount_info['original_price'] ) ) ),
+				wp_kses_post( wc_price( $this->cart_display_price( $cart_item, $discount_info['discounted_price'] ) ) )
 			);
 		}
 
 		return $price;
+	}
+
+	/**
+	 * A stored unit price in the tax basis the cart displays.
+	 *
+	 * The value this class replaces is WC_Cart::get_product_price(), which runs
+	 * the line's unit price through wc_get_price_including_tax() or
+	 * wc_get_price_excluding_tax() according to the "display prices in the
+	 * cart" setting. Doing the same keeps both unit prices on the basis of the
+	 * line subtotal beside them when prices are entered without tax but shown
+	 * with it (or the reverse). Display only — nothing here feeds a total.
+	 *
+	 * @param array        $cart_item Cart line.
+	 * @param string|float $amount    Unit price as stored on the line.
+	 * @return string|float Price to print; $amount untouched without a cart or line product.
+	 */
+	protected function cart_display_price( $cart_item, $amount ) {
+		$product = isset( $cart_item['data'] ) ? $cart_item['data'] : null;
+		$cart    = function_exists( 'WC' ) ? WC()->cart : null;
+
+		if ( ! $product instanceof \WC_Product || ! $cart || ! is_callable( array( $cart, 'display_prices_including_tax' ) ) ) {
+			return $amount;
+		}
+
+		$args = array( 'price' => $amount );
+
+		return $cart->display_prices_including_tax()
+			? wc_get_price_including_tax( $product, $args )
+			: wc_get_price_excluding_tax( $product, $args );
 	}
 
 	/**
@@ -244,11 +275,38 @@ class Quantity_Discount_Rule {
 		}
 
 		// Mirror the cart engine's price basis (Discount_Resolver::compute_quantity):
-		// when apply_to_sale_price is set and the product carries a merchant sale
-		// price, tiers price from the sale price; otherwise from regular price.
-		$sale        = (string) $product->get_sale_price();
-		$sale        = ( '' !== $sale && (float) $sale > 0 ) ? (float) $sale : 0.0;
+		// when apply_to_sale_price is set and the product carries a live merchant
+		// sale price, tiers price from the sale price; otherwise from regular price.
+		$sale        = $this->active_sale_price( $product );
 		$basis_price = ( ! empty( $discount->apply_to_sale_price ) && $sale > 0 ) ? $sale : (float) $regular_price;
+
+		// Same invariants as the cart (Discount_Resolver::compute_quantity): a
+		// tier price is never above the price the shopper pays without the rule
+		// (live sale price, else regular), never below zero, rounded to the
+		// store's price decimals — and a tier that does not beat that price is
+		// not applied, so it is not listed. Without this a merchant sale deeper
+		// than a tier showed a "bulk price" higher than the sale price.
+		$current  = ( $sale > 0 ) ? $sale : (float) $regular_price;
+		$decimals = function_exists( 'wc_get_price_decimals' ) ? wc_get_price_decimals() : 2;
+		$rows     = array();
+
+		foreach ( $tiers as $tier ) {
+			$tier_price = (float) $this->calculate_tiered_price( $basis_price, $tier, $discount );
+			$tier_price = round( max( 0.0, min( $tier_price, $current ) ), $decimals );
+			if ( $tier_price >= $current ) {
+				continue;
+			}
+
+			$rows[] = array(
+				'tier'       => $tier,
+				'tier_price' => $tier_price,
+			);
+		}
+
+		// No tier the cart would apply: no table.
+		if ( empty( $rows ) ) {
+			return;
+		}
 
 		?>
 		<div class="storedash-quantity-pricing-table">
@@ -268,15 +326,17 @@ class Quantity_Discount_Rule {
 					</tr>
 				</thead>
 				<tbody>
-					<?php foreach ( $tiers as $tier ) : ?>
+					<?php foreach ( $rows as $row ) : ?>
 						<?php
+						$tier = $row['tier'];
+
 						$min = isset( $tier['min_quantity'] ) ? (int) $tier['min_quantity'] : 0;
 						$max = isset( $tier['max_quantity'] ) && ! is_null( $tier['max_quantity'] ) && $tier['max_quantity'] !== ''
 							? (int) $tier['max_quantity']
 							: null;
 
-						// Calculate price for this tier
-						$tier_price     = $this->calculate_tiered_price( $basis_price, $tier, $discount );
+						// Price for this tier (already capped like the cart, above).
+						$tier_price     = $row['tier_price'];
 						$discount_value = (float) $tier['discount'];
 						$discount_type  = isset( $tier['discount_type'] ) ? $tier['discount_type'] : $discount->discount_type;
 						?>
@@ -294,7 +354,10 @@ class Quantity_Discount_Rule {
 							<td>
 								<?php
 								if ( $discount_type === 'percentage' ) {
-									echo esc_html( sprintf( '%d%%', $discount_value ) );
+									// Up to 2 decimals, store decimal separator: a 12.5%
+									// tier reads "12.5%" (it was cut to "12%"); whole
+									// percentages read "10%" as before.
+									echo esc_html( wc_format_localized_decimal( wc_format_decimal( $discount_value, 2, true ) ) . '%' );
 								} else {
 									echo wp_kses_post( wc_price( $basis_price - $tier_price ) );
 								}
@@ -312,8 +375,11 @@ class Quantity_Discount_Rule {
 	 * Whether a quantity discount may be advertised for a product on the PDP.
 	 *
 	 * Mirrors the cart engine's gating (Discount_Matcher): target/exclusion
-	 * match plus the disable_on_sale check, so the tier table never advertises
-	 * tiers the cart will refuse to apply.
+	 * match plus the disable_on_sale check, so the tier table does not advertise
+	 * a rule the cart will refuse for this product. Best effort only: the cart
+	 * applies ONE winner per line, so another rule with a better priority or a
+	 * bigger saving can still take the line, and cart-time gates (cart
+	 * conditions, coupons) are not known on a product page.
 	 *
 	 * @since 3.2.0
 	 *

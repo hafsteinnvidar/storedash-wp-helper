@@ -255,9 +255,11 @@ class Waitlist_Handler {
 
 			// Sanitize input. Validation lives in create_entry() so the REST
 			// ingress (headless storefronts) and this AJAX ingress share it.
+			// The is_string() on the email: a crafted `customer_email[]` is an
+			// array, which sanitize_email() cannot take (TypeError on PHP 8).
 			$product_id     = isset( $_POST['product_id'] ) ? absint( $_POST['product_id'] ) : 0;
 			$variation_id   = isset( $_POST['variation_id'] ) ? absint( $_POST['variation_id'] ) : 0;
-			$customer_email = isset( $_POST['customer_email'] ) ? sanitize_email( wp_unslash( $_POST['customer_email'] ) ) : '';
+			$customer_email = ( isset( $_POST['customer_email'] ) && is_string( $_POST['customer_email'] ) ) ? sanitize_email( wp_unslash( $_POST['customer_email'] ) ) : '';
 			$customer_name  = isset( $_POST['customer_name'] ) ? sanitize_text_field( wp_unslash( $_POST['customer_name'] ) ) : '';
 			$customer_phone = isset( $_POST['customer_phone'] ) ? sanitize_text_field( wp_unslash( $_POST['customer_phone'] ) ) : '';
 
@@ -320,7 +322,9 @@ class Waitlist_Handler {
 				)
 			);
 
-		} catch ( \Exception $e ) {
+		} catch ( \Throwable $e ) {
+			// \Throwable, not \Exception: a PHP \Error (e.g. a TypeError) must
+			// also end in the JSON answer the widget can show, not an HTML 500.
 			\StoreDash_Helpers::log_message( 'Waitlist: Error processing submission - ' . $e->getMessage() );
 			wp_send_json_error(
 				array(
@@ -493,7 +497,10 @@ class Waitlist_Handler {
 					continue;
 				}
 				$taxonomy = str_replace( 'attribute_', '', $key );
-				$label    = wc_attribute_label( $taxonomy );
+				// Pass the product: without it WooCommerce cannot resolve a custom
+				// (non-taxonomy) attribute to the name the merchant typed and
+				// returns the slug ('staerd' instead of 'Stærð').
+				$label = wc_attribute_label( $taxonomy, $product );
 				if ( taxonomy_exists( $taxonomy ) ) {
 					$term  = get_term_by( 'slug', $value, $taxonomy );
 					$value = $term && ! is_wp_error( $term ) ? $term->name : ucfirst( $value );
@@ -580,6 +587,11 @@ class Waitlist_Handler {
 				)
 			);
 
+			// The shopper may have ticked the consent box on this visit (e.g.
+			// the SMS wording, shown when they switch to SMS). Sent after the
+			// row write and the entry webhook, like on a new signup.
+			self::send_marketing_optins( $marketing_optin, $notify_channel, $customer_email, $next_phone, $customer_id, $consent_text );
+
 			return array(
 				'id'      => (int) $existing['id'],
 				'updated' => true,
@@ -650,22 +662,44 @@ class Waitlist_Handler {
 			)
 		);
 
-		/*
-		 * Record marketing consent as a SEPARATE event, after the waitlist
-		 * entry is safely persisted. Ordering matters: if the opt-in webhook
-		 * were to fail, the waitlist signup — the thing the shopper actually
-		 * asked for — is already saved. The call is non-blocking and its
-		 * outcome never affects the response.
-		 *
-		 * Source is `waitlist_optin` (since 1.17.0; previously reused
-		 * `signup_widget`) so merchants can tell a waitlist consent apart from
-		 * the newsletter signup widget when targeting automations and lists.
-		 */
-		/*
-		 * The one checkbox means "market to me on the channel(s) I picked":
-		 * Email → e-mail list, SMS → SMS consent (phone-keyed, separate record
-		 * in Storedash), Both → both. Each half needs its own identifier.
-		 */
+		self::send_marketing_optins( $marketing_optin, $notify_channel, $customer_email, $customer_phone, $customer_id, $consent_text );
+
+		return array(
+			'id'      => $waitlist_id,
+			'updated' => false,
+		);
+	}
+
+	/**
+	 * Send the opt-in webhook(s) for a ticked marketing consent box.
+	 *
+	 * Record marketing consent as a SEPARATE event, after the waitlist
+	 * entry is safely persisted. Ordering matters: if the opt-in webhook
+	 * were to fail, the waitlist signup — the thing the shopper actually
+	 * asked for — is already saved. The call is non-blocking and its
+	 * outcome never affects the response.
+	 *
+	 * Source is `waitlist_optin` (since 1.17.0; previously reused
+	 * `signup_widget`) so merchants can tell a waitlist consent apart from
+	 * the newsletter signup widget when targeting automations and lists.
+	 *
+	 * The one checkbox means "market to me on the channel(s) I picked":
+	 * Email → e-mail list, SMS → SMS consent (phone-keyed, separate record
+	 * in Storedash), Both → both. Each half needs its own identifier.
+	 *
+	 * Called for a new entry and for a re-signup that changed the channel or
+	 * phone of a pending entry — the moment a shopper who switches to SMS is
+	 * shown, and may tick, the SMS wording. Sends nothing without the tick.
+	 *
+	 * @param bool     $marketing_optin Whether the shopper ticked the box.
+	 * @param string   $notify_channel  Sanitized channel the shopper picked.
+	 * @param string   $customer_email  Shopper email ('' for an SMS-only entry).
+	 * @param string   $customer_phone  Shopper phone ('' when none).
+	 * @param int|null $customer_id     WP user id, or null for a guest.
+	 * @param string   $consent_text    Wording shown next to the box ('' = the configured label).
+	 * @return void
+	 */
+	private static function send_marketing_optins( bool $marketing_optin, string $notify_channel, $customer_email, $customer_phone, $customer_id, $consent_text ): void {
 		if ( $marketing_optin && class_exists( '\StoreDash\Services\Optin\Opt_In_Handler' ) ) {
 			if ( Waitlist_Config::channel_needs_email( $notify_channel ) && '' !== $customer_email ) {
 				\StoreDash\Services\Optin\Opt_In_Handler::send_optin_webhook(
@@ -694,11 +728,6 @@ class Waitlist_Handler {
 				);
 			}
 		}
-
-		return array(
-			'id'      => $waitlist_id,
-			'updated' => false,
-		);
 	}
 
 	/**

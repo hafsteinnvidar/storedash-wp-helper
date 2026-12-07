@@ -107,7 +107,7 @@ Findings carry a verification marker:
 
 | ID | Done | Item | Effort |
 |----|------|------|--------|
-| DEAD-1 | ☐ | Delete no-op `StoreDash_Module_Loader` | 20m |
+| DEAD-1 | ☑ | Delete no-op `StoreDash_Module_Loader` (done 2026-12-07) | 20m |
 | DEAD-2 | ☐ | Delete 12 dead methods | 45m |
 | DEAD-3 | ☐ | Delete dead `storedash_wp_get_system_info` AJAX handler | 15m |
 | DEAD-4 | ☐ | Delete unreachable `woocommerce_api_auth` SSRF hooks | 20m |

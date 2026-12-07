@@ -58,7 +58,6 @@ class StoreDash_Headless_Account_Emails {
 	 */
 	private function __construct() {
 		add_filter( 'retrieve_password_message', array( $this, 'filter_reset_message' ), 10, 4 );
-		add_filter( 'woocommerce_account_endpoint_url', array( $this, 'filter_account_url' ), 10, 2 );
 		add_filter( 'woocommerce_get_endpoint_url', array( $this, 'filter_wc_endpoint_url' ), 10, 4 );
 	}
 
@@ -116,23 +115,6 @@ class StoreDash_Headless_Account_Emails {
 		);
 
 		return $message;
-	}
-
-	/**
-	 * Point My Account endpoint URLs at the storefront.
-	 *
-	 * @param string $url      The endpoint URL.
-	 * @param string $endpoint The endpoint slug.
-	 * @return string
-	 */
-	public function filter_account_url( $url, $endpoint ) {
-		$storefront = $this->storefront_url();
-
-		if ( '' === $storefront || is_admin() ) {
-			return $url;
-		}
-
-		return $storefront . self::ACCOUNT_PATH;
 	}
 
 	/**

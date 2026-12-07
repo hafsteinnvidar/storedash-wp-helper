@@ -94,20 +94,26 @@ Delete a discount from the WordPress database.
 
 ### GET /discounts/status
 
-Returns aggregate discount statistics.
+Returns aggregate discount statistics, straight from the `storedash_discounts` table.
 
 **Response:**
 ```json
 {
   "success": true,
   "stats": {
-    "total": 10,
-    "active": 5,
-    "by_type": { "product": 3, "category": 2 },
-    "products_with_discounts": 120
+    "total": "10",
+    "active": "5",
+    "by_type": [
+      { "rule_type": "product", "count": "3" },
+      { "rule_type": "category", "count": "2" }
+    ]
   }
 }
 ```
+
+- `total` / `active` are counts as **numeric strings** (raw `COUNT(*)` values). `active` = enabled and inside its start/end dates.
+- `by_type` is a **list** of `{ rule_type, count }` rows (one per rule type that has rules, `count` a numeric string) — not a map. It is `[]` when there are no rules.
+- If a query fails (for example the table is missing) the route answers **500** `storedash_status_failed` with the database error as the message, and logs it.
 
 ## Pricing Engines
 
@@ -123,7 +129,7 @@ Hooks into `woocommerce_get_price_html` and related filters to show strikethroug
 
 ### Third-party badge compat (`Compat/`, since 1.35.0)
 
-A discount is never written to the product — only the price HTML and the on-sale flag change. Add-ons that print their **own** "-20%" badge ignore the price HTML and do arithmetic on `$product->get_price()` / `get_sale_price()` / `get_variation_prices()`, so they saw an on-sale product whose price equals its regular price and printed **"0%"** (Luxa + WooLentor, 2026-11-10).
+A discount is never written to the product — only the price HTML and the on-sale flag change. Add-ons that print their **own** "-20%" badge ignore the price HTML and do arithmetic on `$product->get_price()` / `get_sale_price()` / `get_variation_prices()`, so they saw an on-sale product whose price equals its regular price and printed **"0%"** (merchant report, WooLentor, 2026-11-10).
 
 `Display_Price_Scope` fixes that without a site-wide price swap: while a scope is open, those reads return the resolved discount price (via `Discount_Resolver::display_price()`, the same rule the Store API product filters use); when it closes they are the merchant's stored values again. An adapter decides when it is open — `WooLentor_Compat` opens it only around WooLentor's product-card widgets (Elementor's `elementor/frontend/widget/before_render` / `after_render` pair).
 
@@ -158,7 +164,7 @@ Tier **presentation** plus tier-math helpers. Registers the cart-line price disp
 
 ### Shared Traits
 
-- **Trait_Sale_Check** — Detects merchant-set sales purely by presence of a product sale price (`get_sale_price()`); a product on sale is treated as merchant-discounted. Supports the `disable_on_sale` flag. (The former `wp_storedash_discount_products` tracking-table check was dead code — the table never had writers — and has been removed.)
+- **Trait_Sale_Check** — The one definition of "the merchant's sale is live now": `active_sale_price()` returns the product's sale price only while it is set **and** inside its `date_on_sale_from` / `date_on_sale_to` window (the window `WC_Product::is_on_sale()` checks), else `0.0`. WooCommerce keeps `_sale_price` on a product before a scheduled sale starts and after it ends while charging the regular price, so a stored sale price alone is not a sale. Every "price without our discount" in the engine (resolver basis/cap, cart-total gates, `restore_line`, BOGO free-line price, tier table) and the `disable_on_sale` flag (`is_product_on_merchant_sale()`) go through it. The dates are read directly, never via `is_on_sale()`, which runs the `woocommerce_product_is_on_sale` filter this plugin hooks. (The former `wp_storedash_discount_products` tracking-table check was dead code — the table never had writers — and has been removed.)
 
 > There is no shared conditions trait (`Trait_Discount_Conditions.php` does not
 > exist). Cart-context gates are enforced in exactly one place —
@@ -166,12 +172,21 @@ Tier **presentation** plus tier-math helpers. Registers the cart-line price disp
 > **structural** (targets / taxonomies / exclusions / `disable_on_sale`); its
 > former `check_conditions()` was **removed** (2026-07-03) because WooCommerce
 > resets cart totals before `woocommerce_before_calculate_totals`, so a cart-total
-> read there always saw 0. Cart-quantity eligibility for the priority ceiling is
-> checked separately by `Discount_Priority_Resolver::cart_quantity_condition_met()`
-> (cart-presence-guarded, so display-time behaviour is unchanged). Role-based
+> read there always saw 0. Cart-gate eligibility for the priority ceiling is
+> checked separately by `Discount_Priority_Resolver::eligible_at_cart_calc()` —
+> in **cart context only**, so display pricing never depends on the shopper's
+> cart. Role-based
 > gating (user roles / user exclusions) is **NOT supported** — no
 > `user_roles`/`exclude_user_ids` columns exist on `storedash_discounts`, and the
 > dead parse paths that read them have been removed (audit M4).
+>
+> **Two copies of the gate code — keep them identical.**
+> `Discount_Priority_Resolver` has its own `cart_conditions_met()`,
+> `cart_base_subtotal()` and `cart_paid_quantity()` (used by
+> `eligible_at_cart_calc()`), line-for-line copies of the `Discount_Resolver`
+> methods. A change to one must be made in the other too, or the ceiling and the
+> apply-time gate disagree. `tests/Discounts/Cart_Condition_Gate_ParityTest.php`
+> runs both over the same rules and carts and fails when they differ.
 
 ### Discount_Priority_Resolver
 
@@ -188,7 +203,7 @@ The `conditions` column holds a JSON object gating when a discount applies. In c
 
 `min_quantity`/`max_quantity` mean the **total paid item count in the whole cart**, parallel to `min_cart_total` (whole-cart subtotal) — *not* the quantity of a single qualifying product. Each gate is presence-gated (`! empty()`), so a discount that omits a condition behaves exactly as if the gate were absent.
 
-**Why the subtotal is derived, not `get_subtotal()`:** `WC_Cart::calculate_totals()` resets totals *before* firing `woocommerce_before_calculate_totals`, so `get_subtotal()` reads 0 inside the hook where the resolver runs — the gate could never pass. `cart_base_subtotal()` therefore sums each paid line at its shopper-facing base price (sale price when set, else regular; BOGO free lines excluded). (Fixed 2026-07-03 — the gate was previously inert.)
+**Why the subtotal is derived, not `get_subtotal()`:** `WC_Cart::calculate_totals()` resets totals *before* firing `woocommerce_before_calculate_totals`, so `get_subtotal()` reads 0 inside the hook where the resolver runs — the gate could never pass. `cart_base_subtotal()` therefore sums each paid line at its shopper-facing base price (sale price while the sale is live, else regular; BOGO free lines excluded). (Fixed 2026-07-03 — the gate was previously inert.)
 
 **Display limitation:** these are **cart-context** gates. The display engine (`Discount_Matcher` → `Dynamic_Price_Display`, Store API product schema) runs at price-display time where there is no cart, so cart-quantity (and cart-total) conditions are **not** enforced for display rule types (`product`, `category`, `tag`, `brand`, `store_wide`) on product pages. They take effect once items reach the cart.
 
@@ -198,14 +213,17 @@ When a discount sets `disable_lower_priority = true` and it **applies to a produ
 
 Semantics (implemented by `Engine/Discount_Priority_Resolver`):
 
-1. For a given product, consider every **active** discount (any rule type, display *or* cart) that **structurally** matches the product (`Discount_Matcher::discount_applies_to_product` — exclusions, `disable_on_sale`, and target/taxonomy match; it resolves `bogo`/`quantity` by product `target_ids` too — empty list = store-wide) AND, at cart-calc time, whose cart-quantity condition is met (`cart_quantity_condition_met()`).
+1. For a given product, consider every **active** discount (any rule type, display *or* cart) that **structurally** matches the product (`Discount_Matcher::discount_applies_to_product` — exclusions, `disable_on_sale`, and target/taxonomy match; it resolves `bogo`/`quantity` by product `target_ids` too — empty list = store-wide) AND, **in cart context only** (`get_priority_ceiling( $product, 'cart' )`), whose cart gates are met (`eligible_at_cart_calc()`: min/max cart total, min/max cart quantity, `disable_with_coupons`).
 2. If at least one of those has `disable_lower_priority = true`, let `P` = the smallest `priority` number among them.
 3. Any discount with `priority > P` is suppressed for that product. Discounts with `priority` equal to `P` (a tie) or smaller are unaffected — **only strictly greater priority numbers are suppressed**.
 4. If no matching flagged discount exists, the ceiling is `PHP_INT_MAX` → nothing is suppressed and behaviour is byte-for-byte identical to a build without this option.
 
-The ceiling is computed once per product (request-cached) from the full active-discount set (`Discount_DB_Handler::get_active_discounts()`). Because `Discount_Resolver` is the single decision-maker for both the display surfaces (`Dynamic_Price_Display`) and the cart (`Cart_Discount_Orchestrator`), the same ceiling is honoured everywhere — true cross-engine suppression rather than per-engine first-match-wins. A flagged cart discount (e.g. a priority-1 BOGO) can therefore suppress a lower-priority display discount on the same product, and vice-versa.
+The ceiling is computed once per product and context (request-cached) from the full active-discount set (`Discount_DB_Handler::get_active_discounts()`). Because `Discount_Resolver` is the single decision-maker for both the display surfaces (`Dynamic_Price_Display`) and the cart (`Cart_Discount_Orchestrator`), the same ceiling is honoured everywhere — true cross-engine suppression rather than per-engine first-match-wins. A flagged cart discount (e.g. a priority-1 BOGO) can therefore suppress a lower-priority display discount on the same product, and vice-versa.
 
-**Eligibility caveat:** the applies-to-product test uses the matcher's structural check (exclusions + `disable_on_sale` + target/taxonomy match) plus the cart-quantity gate; cart-total and `disable_with_coupons` are **not** part of ceiling eligibility, so a flagged discount that would be skipped only because of a cart-total gate or an applied coupon still imposes its ceiling.
+**Context rule (do not relax):** the ceiling takes the same `$context` as `Discount_Resolver::resolve()`.
+
+- `'cart'` — structural match **plus all cart gates**. A flagged discount that the cart would skip (cart total / quantity unmet, or `disable_with_coupons` with a coupon applied) imposes no ceiling, so it cannot suppress a lower-priority winner while not applying itself.
+- `'display'` (default: catalog, PDP tier table, Store API products and quantity offer) — **structural match only**. WooCommerce creates a cart object on every frontend request, so reading it on a product page would make the catalog price depend on the shopper's current (usually empty) cart: the flagged rule's gate is unmet while browsing, a lower-priority rule's price is shown, and once the item is in the cart the flagged rule qualifies and the line is charged **more** than the struck-through price. With a structural display ceiling the catalog can only show a price the cart will match or beat (the cart may charge less when the flagged rule's gate turns out unmet).
 
 ## Database Tables
 

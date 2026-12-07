@@ -48,12 +48,27 @@ class Meta_Writer {
 	const MAX_LENGTH = 2000;
 
 	/**
+	 * Fired by announce_changes(): robots or canonical meta was written or
+	 * deleted in this request. Those two decide whether a URL is listed in
+	 * the sitemap, and a direct meta write fires no post / term save hook, so
+	 * Sitemap_Generator clears its cache on this action.
+	 */
+	const INDEXING_ACTION = 'storedash_seo_indexing_meta_changed';
+
+	/**
 	 * Writers: fn( string $type, int $id, string $key, string $value ),
 	 * fn( string $type, int $id, string $key ), fn( string $type, int $id ).
 	 *
 	 * @var callable[]
 	 */
 	private $ops;
+
+	/**
+	 * Meta keys apply() wrote or deleted since the last announce_changes().
+	 *
+	 * @var array<string,bool>
+	 */
+	private $touched = array();
 
 	/**
 	 * Constructor.
@@ -208,11 +223,31 @@ class Meta_Writer {
 		if ( $written || $deleted ) {
 			call_user_func( $this->ops['clean'], $type, $id );
 		}
+		foreach ( array_merge( $written, $deleted ) as $key ) {
+			$this->touched[ (string) $key ] = true;
+		}
 
 		return array(
 			'written' => $written,
 			'deleted' => $deleted,
 		);
+	}
+
+	/**
+	 * Call once after a batch of apply() calls: fires INDEXING_ACTION a single
+	 * time when any of them wrote or deleted robots / canonical meta (never
+	 * per row, never for titles / descriptions).
+	 *
+	 * @return bool Fired.
+	 */
+	public function announce_changes(): bool {
+		$touched       = $this->touched;
+		$this->touched = array();
+		if ( ! isset( $touched[ self::FIELDS['robots'] ] ) && ! isset( $touched[ self::FIELDS['canonical'] ] ) ) {
+			return false;
+		}
+		do_action( 'storedash_seo_indexing_meta_changed' ); // Literal so WPCS sees the prefix; keep equal to the INDEXING_ACTION constant above.
+		return true;
 	}
 
 	/**

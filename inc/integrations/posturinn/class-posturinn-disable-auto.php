@@ -31,9 +31,6 @@ class StoreDash_Disable_Posturinn_Auto {
 
 		// Also try to disable it on plugins_loaded in case Posturinn loads late
 		add_action( 'plugins_loaded', array( $this, 'disable_automatic_shipments' ), 999 );
-
-		// And once more after WooCommerce loads
-		add_action( 'woocommerce_loaded', array( $this, 'disable_automatic_shipments' ), 1 );
 	}
 
 	/**

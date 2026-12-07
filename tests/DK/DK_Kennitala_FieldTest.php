@@ -24,6 +24,14 @@ class DK_Kennitala_FieldTest extends TestCase {
 	const VALID   = '0101302989';
 	const INVALID = '0101302999';
 
+	/**
+	 * True when this process loaded the class file while hooks were being
+	 * recorded, i.e. the 'mode off → no hooks' check in setUp() was a real one.
+	 *
+	 * @var bool
+	 */
+	private static $file_load_was_recorded = false;
+
 	protected function setUp(): void {
 		DK_Test_WP::reset();
 		$ref = new ReflectionProperty( DK_Config::class, 'cache' );
@@ -34,10 +42,42 @@ class DK_Kennitala_FieldTest extends TestCase {
 		// The file self-instantiates once; load it lazily so the first load
 		// happens with a known (off) config and registers nothing.
 		if ( ! class_exists( DK_Kennitala_Field::class ) ) {
+			$recorded = self::hooks_are_recorded();
 			require_once __DIR__ . '/../../inc/services/dk/class-dk-kennitala-field.php';
 			$this->assertSame( array(), DK_Test_WP::$hooks, 'mode off → no hooks' );
+			self::$file_load_was_recorded = $recorded;
 			DK_Test_WP::reset();
 		}
+	}
+
+	/**
+	 * Whether add_action() / add_filter() write to DK_Test_WP::$hooks.
+	 *
+	 * In a full run another test file defines both as no-ops before dk-stubs.php
+	 * loads, and then nothing is recorded. The registration tests below run in
+	 * their own process (PHPUnit loads only tests/bootstrap.php + this file
+	 * there), so the recording stubs in dk-stubs.php are the ones defined.
+	 *
+	 * @return bool
+	 */
+	private static function hooks_are_recorded(): bool {
+		$before = DK_Test_WP::$hooks;
+		add_filter( 'dk_test_probe_filter', 'dk_test_probe' );
+		add_action( 'dk_test_probe_action', 'dk_test_probe' );
+		$recorded = isset( DK_Test_WP::$hooks['dk_test_probe_filter'], DK_Test_WP::$hooks['dk_test_probe_action'] );
+		DK_Test_WP::$hooks = $before;
+		return $recorded;
+	}
+
+	/**
+	 * Fail loudly (never skip) when hook recording is off: without it every
+	 * "registers nothing" check passes whatever the constructor does.
+	 */
+	private function assert_hooks_are_recorded(): void {
+		$this->assertTrue(
+			self::hooks_are_recorded(),
+			'add_action()/add_filter() must be the recording stubs from dk-stubs.php — this test has to run in its own process'
+		);
 	}
 
 	private function configure( string $mode, string $position = 'top' ): DK_Kennitala_Field {
@@ -58,18 +98,34 @@ class DK_Kennitala_FieldTest extends TestCase {
 
 	// ── Registration ────────────────────────────────────────────────────
 
+	// These run in a separate process each: see hooks_are_recorded().
+
+	/**
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
+	public function test_loading_the_file_with_mode_off_registers_nothing(): void {
+		// The file-scope `new DK_Kennitala_Field()` ran in setUp() of this very
+		// process, with the mode off, and setUp() asserted an empty hook list.
+		$this->assertTrue( self::$file_load_was_recorded, 'the file must have been loaded in this process with hook recording on' );
+	}
+
+	/**
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
 	public function test_off_registers_nothing(): void {
+		$this->assert_hooks_are_recorded();
 		$this->configure( 'off' );
 		$this->assertSame( array(), DK_Test_WP::$hooks );
 	}
 
+	/**
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
 	public function test_optional_registers_classic_and_block_hooks(): void {
-		// In the full suite another test file may have stubbed add_filter() as
-		// a no-op first; hook recording then is impossible, not wrong.
-		add_filter( 'dk_test_probe', 'dk_test_probe' );
-		if ( ! isset( DK_Test_WP::$hooks['dk_test_probe'] ) ) {
-			$this->markTestSkipped( 'add_filter() stubbed elsewhere without recording' );
-		}
+		$this->assert_hooks_are_recorded();
 		$this->configure( 'optional' );
 		$hooks = array_keys( DK_Test_WP::$hooks );
 		foreach ( array(
@@ -87,6 +143,55 @@ class DK_Kennitala_FieldTest extends TestCase {
 			$this->assertContains( $hook, $hooks );
 		}
 		$this->assertSame( 30, DK_Test_WP::$hooks['woocommerce_checkout_fields'][0]['priority'], 'after DKSync add(10)+move(20)' );
+	}
+
+	/**
+	 * The whole registration contract: exactly these hooks, each once, on these
+	 * methods and priorities — for both modes that turn the field on.
+	 *
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 * @dataProvider enabled_modes
+	 *
+	 * @param string $mode kennitala_mode.
+	 */
+	public function test_enabled_modes_register_exactly_the_documented_hooks( string $mode ): void {
+		$this->assert_hooks_are_recorded();
+		$field = $this->configure( $mode );
+
+		$registered = array();
+		foreach ( DK_Test_WP::$hooks as $hook => $entries ) {
+			$this->assertCount( 1, $entries, $hook . ' is registered once' );
+			$this->assertSame( $field, $entries[0]['callback'][0], $hook . ' calls back into the field instance' );
+			$registered[ $hook ] = array( $entries[0]['callback'][1], $entries[0]['priority'] );
+		}
+		ksort( $registered );
+
+		$expected = array(
+			// Classic checkout.
+			'woocommerce_checkout_fields'                         => array( 'add_classic_field', 30 ),
+			'woocommerce_after_checkout_validation'               => array( 'validate_classic', 10 ),
+			'woocommerce_checkout_create_order'                   => array( 'save_to_order_classic', 10 ),
+			'woocommerce_checkout_update_customer'                => array( 'save_to_customer_classic', 10 ),
+			'woocommerce_checkout_get_value'                      => array( 'prefill_classic', 10 ),
+			'wp_footer'                                           => array( 'print_classic_script', 30 ),
+			// Block checkout.
+			'woocommerce_init'                                    => array( 'register_block_field', 20 ),
+			'woocommerce_blocks_validate_location_address_fields' => array( 'validate_block_address', 10 ),
+			'woocommerce_store_api_checkout_order_processed'      => array( 'bridge_block_to_order_meta', 15 ),
+			// Admin order screen.
+			'woocommerce_admin_order_data_after_billing_address'  => array( 'render_admin', 10 ),
+		);
+		ksort( $expected );
+
+		$this->assertSame( $expected, $registered );
+	}
+
+	public function enabled_modes(): array {
+		return array(
+			'optional' => array( 'optional' ),
+			'required' => array( 'required' ),
+		);
 	}
 
 	// ── Classic: field definition ───────────────────────────────────────

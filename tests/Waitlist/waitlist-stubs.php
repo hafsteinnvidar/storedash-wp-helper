@@ -5,12 +5,15 @@
  * Options, WP_Error, wc_get_product and StoreDash_Helpers come from
  * tests/bootstrap.php; add_action / wp_remote_post (recorded, never sent)
  * come from the opt-in stubs. This file adds the sanitisers and a $wpdb
- * double the waitlist handler touches.
+ * double the waitlist handler touches. sanitize_email() follows WordPress
+ * core's rules (waitlist-sanitize-email-stub.php), not a plain trim().
  *
  * @package StoreDash\Tests
  */
 
 require_once __DIR__ . '/../Optin/optin-stubs.php';
+// sanitize_email() as WordPress core does it (see the file header for why).
+require_once __DIR__ . '/waitlist-sanitize-email-stub.php';
 
 foreach ( array(
 	'MINUTE_IN_SECONDS' => 60,
@@ -30,7 +33,7 @@ if ( ! function_exists( 'absint' ) ) {
 }
 if ( ! function_exists( 'sanitize_email' ) ) {
 	function sanitize_email( $email ) {
-		return trim( (string) $email );
+		return waitlist_test_wp_sanitize_email( $email );
 	}
 }
 if ( ! function_exists( 'sanitize_text_field' ) ) {

@@ -69,15 +69,6 @@ class StoreDash_Admin_Assets {
 			array(
 				'ajaxUrl' => admin_url( 'admin-ajax.php' ),
 				'nonce'   => wp_create_nonce( 'storedash-wp-admin' ),
-				'strings' => array(
-					'saved'      => __( 'Saved successfully!', 'storedash' ),
-					'error'      => __( 'Error occurred. Please try again.', 'storedash' ),
-					'confirm'    => __( 'Are you sure?', 'storedash' ),
-					'loading'    => __( 'Loading...', 'storedash' ),
-					'rebuilding' => __( 'Rebuilding index...', 'storedash' ),
-					'processing' => __( 'Processing...', 'storedash' ),
-				),
-				'version' => STOREDASH_VERSION,
 			)
 		);
 	}
@@ -94,20 +85,5 @@ class StoreDash_Admin_Assets {
 		}
 
 		return STOREDASH_VERSION;
-	}
-
-	/**
-	 * Check if we're on a StoreDash WP admin page
-	 *
-	 * @return bool
-	 */
-	public function is_storedash_wp_page() {
-		$screen = get_current_screen();
-
-		if ( ! $screen ) {
-			return false;
-		}
-
-		return strpos( $screen->id, 'storedash-wp' ) !== false;
 	}
 }

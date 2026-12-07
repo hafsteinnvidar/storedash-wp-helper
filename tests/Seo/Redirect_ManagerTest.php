@@ -207,14 +207,24 @@ class Redirect_ManagerTest extends TestCase {
 			)
 		);
 
-		$this->request( $m, '/old/?utm=1' );
-		$this->request( $m, '/old' );
-		$this->request( $m, '/ext', 'HEAD' );
-		$this->request( $m, '/gone' );
-		$this->request( $m, '/missing' );
-		$this->request( $m, '/old', 'POST' );
-		$this->request( $m, '/cart' );
-		$this->request( $m, '/?rest_route=/old' );
+		// Every do_action() lands in this list (shared stub); no setUp() clears it.
+		$GLOBALS['__seo_actions'] = array();
+		$fired                    = array();
+		$requests                 = array(
+			array( '/old/?utm=1', 'GET' ),
+			array( '/old', 'GET' ),
+			array( '/ext', 'HEAD' ),
+			array( '/gone', 'GET' ),
+			array( '/missing', 'GET' ),           // No row.
+			array( '/old', 'POST' ),              // Not GET / HEAD.
+			array( '/cart', 'GET' ),              // Row matches, WC page path is protected.
+			array( '/?rest_route=/old', 'GET' ),  // No row ('/' is never a source).
+			array( '/old?rest_route=/x', 'GET' ), // Row matches, the query makes it a REST request: protected.
+		);
+		foreach ( $requests as $request ) {
+			$this->request( $m, $request[0], $request[1] );
+			$fired[] = count( array_keys( $GLOBALS['__seo_actions'], Redirect_Manager::MATCHED_ACTION, true ) );
+		}
 
 		$this->assertSame(
 			array(
@@ -225,6 +235,9 @@ class Redirect_ManagerTest extends TestCase {
 			),
 			$m->responses
 		);
+		// Bot_Crawl_Logger listens on MATCHED_ACTION to count bot hits on redirected
+		// 404s: fired once per answered request, never for a request left alone.
+		$this->assertSame( array( 1, 2, 3, 4, 4, 4, 4, 4, 4 ), $fired, 'MATCHED_ACTION count after each request' );
 		$drained = Redirect_Manager::drain_hits();
 		$this->assertSame( array( '/old' => 2, '/ext' => 1, '/gone' => 1 ), $drained['hits'] );
 		$this->assertNotNull( $drained['since'] );

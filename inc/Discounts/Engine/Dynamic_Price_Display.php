@@ -409,11 +409,15 @@ class Dynamic_Price_Display {
 				'discount_type'    => $result->discount->discount_type,
 			);
 
-			$variation_data['price_html'] = $this->format_sale_price_html(
+			// Same wrapper WooCommerce puts around a variation's price
+			// (WC_Product_Variable::get_available_variation): without it the
+			// `.price` rules of WooCommerce and the theme stop matching the
+			// price shown when the variation is selected.
+			$variation_data['price_html'] = '<span class="price">' . $this->format_sale_price_html(
 				self::display_base( $result ),
 				$result->unit_price,
 				$variation
-			);
+			) . '</span>';
 		}
 
 		return $variation_data;

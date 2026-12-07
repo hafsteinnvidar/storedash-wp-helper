@@ -90,6 +90,8 @@ class Cart_Tracking {
 
 		// Headless storefronts never reach either hook above in the shopper's
 		// session; emptying the cart (after the order is confirmed) is their end.
+		// WordPress checkouts can miss both too — there the token is released
+		// only when the emptied cart was really bought.
 		add_action( 'woocommerce_cart_emptied', array( $this, 'maybe_unset_cart_token_for_storefront' ), 20 );
 
 		// Checkout order processed - use priority 10 to run before cart token is unset
@@ -345,6 +347,16 @@ class Cart_Tracking {
 
 		$cart_data = new Cart_Data();
 
+		// An empty cart that was never given a token is not a cart to track.
+		// Everything below asks Cart_Data for the token, which mints one when
+		// none exists — that saved a total-0 row and reported it to Storedash
+		// as a new cart (the order-received page gets here after the thank-you
+		// hook released the ordered cart's token). An emptied cart that still
+		// holds its token keeps going, so Storedash learns it is empty.
+		if ( $cart_data->cart_is_empty() && '' === $this->get_existing_cart_token() ) {
+			return;
+		}
+
 		// Allow tracking of all carts, including guest carts without email
 		// Commented out to enable immediate guest cart tracking
 		// if (empty($cart_data->customer_id) &&
@@ -395,7 +407,21 @@ class Cart_Tracking {
 
 		// The local woodash_carts row must ALWAYS stay fresh — the trailing
 		// flush and the abandoned-cart cron read the cart from this row.
-		$this->save_cart_data( $cart_array );
+		$saved = $this->save_cart_data( $cart_array );
+
+		// The token belongs to a cart whose order was already placed (the row is
+		// a conversion record, so save_cart_data() left it alone) and WooCommerce
+		// has since emptied that cart. Reporting it as an empty cart makes
+		// Storedash erase the converted cart's total, items and email — the
+		// receiver applies every cart.updated field as sent. Release the
+		// finished token instead, so the shopper's next cart gets its own.
+		// A cart that still has items keeps syncing below: the row turns
+		// 'converted' when the order is created, before payment, and a shopper
+		// retrying a failed payment is still on this token.
+		if ( ! $saved && $cart_data->cart_is_empty() ) {
+			$this->unset_cart_token();
+			return;
+		}
 
 		do_action( 'woodash_synced_cart', $cart_array );
 
@@ -430,12 +456,33 @@ class Cart_Tracking {
 	}
 
 	/**
+	 * The shopper's current cart token, without minting one.
+	 *
+	 * Same lookup order as Cart_Data::get_cart_token() — the logged-in
+	 * shopper's user meta first, then the session — but read-only.
+	 *
+	 * @return string Cart token, or '' when the shopper has none.
+	 */
+	protected function get_existing_cart_token() {
+		$cart_token = '';
+		$user_id    = get_current_user_id();
+
+		if ( ! empty( $user_id ) ) {
+			$cart_token = get_user_meta( $user_id, '_woodash_cart_token', true );
+		}
+
+		if ( empty( $cart_token ) && WC()->session ) {
+			$cart_token = WC()->session->get( 'woodash_cart_token' );
+		}
+
+		return empty( $cart_token ) ? '' : (string) $cart_token;
+	}
+
+	/**
 	 * Whether the local cart row needs un-abandoning (recovery_status is
-	 * 'abandoned' or 'pending'). Reads the DB directly — the woodash_carts
-	 * object-cache entry can be stale here because the abandon cron flips
-	 * recovery_status via direct SQL without invalidating it. When a reset is
-	 * needed, the cache entry is deleted so save_cart_data() sees the real
-	 * status and runs its reset branch.
+	 * 'abandoned' or 'pending'). Reads the DB directly: the abandon cron and
+	 * the recovery link flip recovery_status with direct SQL. When a reset is
+	 * needed, save_cart_data() reads the row again and runs its reset branch.
 	 *
 	 * @param string $cart_token Cart token.
 	 * @return bool
@@ -456,12 +503,7 @@ class Cart_Tracking {
 			)
 		);
 
-		if ( in_array( $status, array( 'abandoned', 'pending' ), true ) ) {
-			wp_cache_delete( 'woodash_cart_' . $cart_token, 'woodash_carts' );
-			return true;
-		}
-
-		return false;
+		return in_array( $status, array( 'abandoned', 'pending' ), true );
 	}
 
 	/**
@@ -504,75 +546,76 @@ class Cart_Tracking {
 			return;
 		}
 
-		$cart_contents = json_decode( $cart->cart_contents, true );
-
-		$cart_data = array(
-			'cart_token'      => $cart->cart_token,
-			'customer_id'     => $cart->customer_id ? (int) $cart->customer_id : null,
-			'email'           => $cart->email,
-			'name'            => $cart->name,
-			'phone'           => $cart->phone,
-			'total'           => $cart->total,
-			'subtotal'        => $cart->subtotal,
-			'total_tax'       => $cart->total_tax,
-			'total_discount'  => $cart->total_discount,
-			'total_shipping'  => $cart->total_shipping,
-			'total_fee'       => $cart->total_fee,
-			'currency'        => $cart->currency,
-			'locale'          => $cart->locale,
-			'email_opt_out'   => (bool) $cart->email_opt_out,
-			'marketing_optin' => (int) $cart->marketing_optin,
-			'cart'            => $cart_contents,
-			'client_session'  => json_decode( $cart->client_session, true ),
-			'cart_contents'   => $cart_contents,
-			'cart_hash'       => $cart->cart_hash,
-		);
+		$cart_data                  = $this->payload_from_row( $cart );
+		$cart_data['cart_contents'] = $cart_data['cart'];
+		$cart_data['cart_hash']     = $cart->cart_hash;
 
 		$this->trigger_cart_webhook( 'updated', $cart_data );
+	}
+
+	/**
+	 * The fields every cart webhook built from a stored row starts with.
+	 *
+	 * One mapping for the trailing `updated` flush, `abandoned`, and
+	 * `converted` / `recovered` (order hook and cron sweep); each caller
+	 * appends its own extras. $wpdb returns every column as a string, and
+	 * storedash-sync decodes the payload strictly, so the casts here are part
+	 * of the contract: customer_id is an int or null, never a numeric string.
+	 * tests/Carts/Cart_Tracking_Row_Webhook_PayloadTest.php pins every
+	 * payload key for key.
+	 *
+	 * @param object|array $row woodash_carts row (object or ARRAY_A).
+	 * @return array
+	 */
+	private function payload_from_row( $row ) {
+		$row = (array) $row;
+
+		return array(
+			'cart_token'      => $row['cart_token'],
+			'customer_id'     => $row['customer_id'] ? (int) $row['customer_id'] : null,
+			'email'           => $row['email'],
+			'name'            => $row['name'],
+			'phone'           => $row['phone'],
+			'total'           => $row['total'],
+			'subtotal'        => $row['subtotal'],
+			'total_tax'       => $row['total_tax'],
+			'total_discount'  => $row['total_discount'],
+			'total_shipping'  => $row['total_shipping'],
+			'total_fee'       => $row['total_fee'],
+			'currency'        => $row['currency'],
+			'locale'          => $row['locale'],
+			'email_opt_out'   => (bool) $row['email_opt_out'],
+			'marketing_optin' => (int) $row['marketing_optin'],
+			'cart'            => json_decode( $row['cart_contents'], true ),
+			'client_session'  => json_decode( $row['client_session'], true ),
+		);
 	}
 
 	/**
 	 * Save cart data to database
 	 *
 	 * @param array $cart_data
+	 * @return bool False when the row is already converted/recovered and was
+	 *              left untouched, true when the cart was written.
 	 */
 	protected function save_cart_data( $cart_data ) {
 		global $wpdb;
 		$table_name = storedash_get_cart_table_name();
 
-		// Only use cache for read-heavy operations, not during checkout
-		$cache_key = 'woodash_cart_' . $cart_data['cart_token'];
-		$existing  = false;
-
-		// Skip cache during checkout or if cart has items (critical operations)
-		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- WooCommerce checkout nonce already verified
-		$is_checkout = ( isset( $_POST['woocommerce_checkout_place_order'] ) ||
-						is_checkout() ||
-						( isset( $cart_data['items'] ) && ! empty( $cart_data['items'] ) ) );
-
-		if ( ! $is_checkout ) {
-			$existing = wp_cache_get( $cache_key, 'woodash_carts' );
-		}
-
-		if ( false === $existing ) {
-			// Cache miss or checkout - query database
-			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name is safe ($wpdb->prefix + constant)
-			$existing = $wpdb->get_row(
-				$wpdb->prepare(
-					"SELECT id, recovery_status, converted_order_id FROM $table_name WHERE cart_token = %s",
-					$cart_data['cart_token']
-				)
-			);
-
-			// Only cache if not during checkout and cache backend is available
-			if ( $existing && ! $is_checkout && function_exists( 'wp_cache_get' ) ) {
-				wp_cache_set( $cache_key, $existing, 'woodash_carts', 180 ); // Reduced to 3 minutes
-			}
-		}
+		// Always read the row itself (one indexed lookup): recovery_status
+		// decides everything below, and the abandon cron, checkout and the
+		// recovery link all change it with direct writes.
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name is safe ($wpdb->prefix + constant)
+		$existing = $wpdb->get_row(
+			$wpdb->prepare(
+				"SELECT id, recovery_status, converted_order_id FROM $table_name WHERE cart_token = %s",
+				$cart_data['cart_token']
+			)
+		);
 
 		// Don't update if cart is already converted or recovered
 		if ( $existing && in_array( $existing->recovery_status, array( 'converted', 'recovered' ), true ) ) {
-			return;
+			return false;
 		}
 
 		// Cart_Data::to_array() returns a minimal ['cart_token', 'cart' => false]
@@ -614,9 +657,7 @@ class Cart_Tracking {
 			$wpdb->insert( $table_name, $data );
 		}
 
-		// Invalidate cache after update/insert
-		$cache_key = 'woodash_cart_' . $cart_data['cart_token'];
-		wp_cache_delete( $cache_key, 'woodash_carts' );
+		return true;
 	}
 
 	/**
@@ -780,21 +821,38 @@ class Cart_Tracking {
 	}
 
 	/**
-	 * Release the cart token when a headless storefront empties the cart.
+	 * Release the cart token when the cart is emptied after its order.
 	 *
 	 * A headless storefront never loads the WP thank-you page, and the payment
 	 * callback runs outside the shopper's session, so neither unset_cart_token()
 	 * hook reaches this session. The storefront empties the cart once the order
 	 * is confirmed; release the token then so the shopper's next cart is
-	 * tracked under a fresh one. Limited to storefront requests — WordPress
-	 * checkouts keep their existing release points.
+	 * tracked under a fresh one.
+	 *
+	 * A WordPress checkout can miss both hooks too (payment confirmed by the
+	 * gateway's server callback, shopper never lands on the classic thank-you
+	 * page). WooCommerce still empties the cart once the order has gone
+	 * through, so the token is released here as well — but only when the cart
+	 * was really bought. The row turns 'converted' when the order is created,
+	 * before payment: a shopper whose payment failed keeps the token, so the
+	 * retry stays on this cart. Emptying a cart that was never ordered keeps
+	 * the token too, so a queued sync can still report the cart as empty.
 	 */
 	public function maybe_unset_cart_token_for_storefront() {
-		if ( ! \StoreDash_Helpers::is_storefront_request() ) {
+		if ( \StoreDash_Helpers::is_storefront_request() ) {
+			$this->unset_cart_token();
 			return;
 		}
 
-		$this->unset_cart_token();
+		if ( ! self::cart_tracking_enabled() ) {
+			return;
+		}
+
+		$cart_token = $this->get_existing_cart_token();
+
+		if ( '' !== $cart_token && Cart_Recovery::instance()->is_cart_purchased( $cart_token ) ) {
+			$this->unset_cart_token();
+		}
 	}
 
 	/**
@@ -902,26 +960,8 @@ class Cart_Tracking {
 			);
 
 			// Prepare cart data for webhook
-			$cart_data = array(
-				'cart_token'      => $cart['cart_token'],
-				'customer_id'     => $cart['customer_id'] ? (int) $cart['customer_id'] : null,
-				'email'           => $cart['email'],
-				'name'            => $cart['name'],
-				'phone'           => $cart['phone'],
-				'total'           => $cart['total'],
-				'subtotal'        => $cart['subtotal'],
-				'total_tax'       => $cart['total_tax'],
-				'total_discount'  => $cart['total_discount'],
-				'total_shipping'  => $cart['total_shipping'],
-				'total_fee'       => $cart['total_fee'],
-				'currency'        => $cart['currency'],
-				'locale'          => $cart['locale'],
-				'email_opt_out'   => (bool) $cart['email_opt_out'],
-				'marketing_optin' => (int) $cart['marketing_optin'],
-				'cart'            => json_decode( $cart['cart_contents'], true ),
-				'client_session'  => json_decode( $cart['client_session'], true ),
-				'order_id'        => $order_id,
-			);
+			$cart_data             = $this->payload_from_row( $cart );
+			$cart_data['order_id'] = $order_id;
 
 			// Check if it's a recovered cart
 			$is_recovered = $order->get_meta( '_woodash_cart_recovered' );
@@ -983,7 +1023,8 @@ class Cart_Tracking {
 
 		$data_changed = false;
 
-		if ( ! empty( $_POST['email'] ) && is_email( wp_unslash( $_POST['email'] ) ) ) {
+		// is_string(): a crafted `email[]` is an array; is_email() cannot take one (TypeError on PHP 8).
+		if ( ! empty( $_POST['email'] ) && is_string( $_POST['email'] ) && is_email( wp_unslash( $_POST['email'] ) ) ) {
 			$new_email     = sanitize_email( wp_unslash( $_POST['email'] ) );
 			$current_email = WC()->customer->get_email();
 
@@ -1398,35 +1439,17 @@ class Cart_Tracking {
 				continue;
 			}
 
-			$cart_data = array(
-				'cart_token'      => $cart->cart_token,
-				'customer_id'     => $cart->customer_id ? (int) $cart->customer_id : null,
-				'email'           => $cart->email,
-				'name'            => $cart->name,
-				'phone'           => $cart->phone,
-				'total'           => $cart->total,
-				'subtotal'        => $cart->subtotal,
-				'total_tax'       => $cart->total_tax,
-				'total_discount'  => $cart->total_discount,
-				'total_shipping'  => $cart->total_shipping,
-				'total_fee'       => $cart->total_fee,
-				'currency'        => $cart->currency,
-				'locale'          => $cart->locale,
-				'email_opt_out'   => (bool) $cart->email_opt_out,
-				'marketing_optin' => (int) $cart->marketing_optin,
-				'cart'            => json_decode( $cart->cart_contents, true ),
-				'client_session'  => json_decode( $cart->client_session, true ),
-				'cart_hash'       => $cart->cart_hash,
-				// CI-97: convert to GMT on the way out. $batch_timestamp (and so the
-				// stored abandoned_at) is site-local current_time('mysql') because it
-				// also anchors the abandonment window against the site-local
-				// updated_at — that must NOT change. storedash-sync parses this JSON
-				// field with a zoneless layout, i.e. as UTC, so shipping site-local
-				// time shifted carts.abandoned_at by the site's offset on every
-				// non-UTC store. get_gmt_from_date() keeps the same 'Y-m-d H:i:s'
-				// shape, so the consumer's parser is unchanged.
-				'abandoned_at'    => $cart->abandoned_at ? get_gmt_from_date( $cart->abandoned_at ) : null,
-			);
+			$cart_data              = $this->payload_from_row( $cart );
+			$cart_data['cart_hash'] = $cart->cart_hash;
+			// CI-97: convert to GMT on the way out. $batch_timestamp (and so the
+			// stored abandoned_at) is site-local current_time('mysql') because it
+			// also anchors the abandonment window against the site-local
+			// updated_at — that must NOT change. storedash-sync parses this JSON
+			// field with a zoneless layout, i.e. as UTC, so shipping site-local
+			// time shifted carts.abandoned_at by the site's offset on every
+			// non-UTC store. get_gmt_from_date() keeps the same 'Y-m-d H:i:s'
+			// shape, so the consumer's parser is unchanged.
+			$cart_data['abandoned_at'] = $cart->abandoned_at ? get_gmt_from_date( $cart->abandoned_at ) : null;
 
 			$this->trigger_cart_webhook( 'abandoned', $cart_data );
 
@@ -1489,26 +1512,8 @@ class Cart_Tracking {
 			// guard in the SELECT above and the flag write below.
 
 			// Prepare cart data for webhook
-			$cart_data = array(
-				'cart_token'      => $cart->cart_token,
-				'customer_id'     => $cart->customer_id ? (int) $cart->customer_id : null,
-				'email'           => $cart->email,
-				'name'            => $cart->name,
-				'phone'           => $cart->phone,
-				'total'           => $cart->total,
-				'subtotal'        => $cart->subtotal,
-				'total_tax'       => $cart->total_tax,
-				'total_discount'  => $cart->total_discount,
-				'total_shipping'  => $cart->total_shipping,
-				'total_fee'       => $cart->total_fee,
-				'currency'        => $cart->currency,
-				'locale'          => $cart->locale,
-				'email_opt_out'   => (bool) $cart->email_opt_out,
-				'marketing_optin' => (int) $cart->marketing_optin,
-				'cart'            => json_decode( $cart->cart_contents, true ),
-				'client_session'  => json_decode( $cart->client_session, true ),
-				'order_id'        => $cart->converted_order_id,
-			);
+			$cart_data             = $this->payload_from_row( $cart );
+			$cart_data['order_id'] = $cart->converted_order_id;
 
 			// A recovered cart carries the _woodash_cart_recovered order meta;
 			// emit 'recovered' vs 'converted' so recovery attribution is not lost

@@ -340,6 +340,19 @@ class Discount_DB_Handler {
 
 		self::clear_active_discounts_cache();
 
+		if ( ! $result ) {
+			// Same as insert_discount(): leave the cause in the store's log.
+			// Callers only see the bool.
+			\StoreDash_Helpers::log_message(
+				'Update failed',
+				'error',
+				array(
+					'discount_id' => $discount_id,
+					'wpdb_error'  => $wpdb->last_error,
+				)
+			);
+		}
+
 		return $result;
 	}
 
@@ -373,6 +386,7 @@ class Discount_DB_Handler {
 	 * @since 1.0.0
 	 *
 	 * @return array Statistics.
+	 * @throws \RuntimeException When one of the queries fails (e.g. the table is missing).
 	 */
 	public function get_status_stats() {
 		global $wpdb;
@@ -382,6 +396,7 @@ class Discount_DB_Handler {
 		// Total discounts
 		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name is safe ($wpdb->prefix + constant)
 		$stats['total'] = $wpdb->get_var( "SELECT COUNT(*) FROM {$this->table_name}" );
+		$this->throw_on_status_query_error();
 
 		// Active discounts
 		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name is safe ($wpdb->prefix + constant)
@@ -391,6 +406,7 @@ class Discount_DB_Handler {
 			 AND (start_date IS NULL OR start_date <= UTC_TIMESTAMP())
 			 AND (end_date IS NULL OR end_date >= UTC_TIMESTAMP())"
 		);
+		$this->throw_on_status_query_error();
 
 		// By type
 		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name is safe ($wpdb->prefix + constant)
@@ -399,7 +415,33 @@ class Discount_DB_Handler {
 			 FROM {$this->table_name}
 			 GROUP BY rule_type"
 		);
+		$this->throw_on_status_query_error();
 
 		return $stats;
+	}
+
+	/**
+	 * Stop get_status_stats() when the query that just ran failed.
+	 *
+	 * wpdb never throws and clears `last_error` before every query, so the
+	 * check has to come right after each query: a missing table would
+	 * otherwise be reported as null counts with a success status.
+	 *
+	 * @throws \RuntimeException With the database error.
+	 */
+	private function throw_on_status_query_error() {
+		global $wpdb;
+
+		if ( '' === (string) $wpdb->last_error ) {
+			return;
+		}
+
+		\StoreDash_Helpers::log_message(
+			'Status query failed',
+			'error',
+			array( 'wpdb_error' => $wpdb->last_error )
+		);
+
+		throw new \RuntimeException( (string) $wpdb->last_error ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- DB error text; caught by the status controller and returned as a WP_Error, never echoed as HTML.
 	}
 }

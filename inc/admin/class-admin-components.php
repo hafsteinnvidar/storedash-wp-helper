@@ -64,7 +64,7 @@ class StoreDash_Admin_Components {
 		<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- $tag is a safe internal value ('a' or 'button'). ?>
 		<<?php echo $tag; ?> <?php echo implode( ' ', $attrs ); ?>>
 			<?php if ( $args['icon'] ) : ?>
-				<?php echo wp_kses_post( $args['icon'] ); ?>
+				<?php echo wp_kses( $args['icon'], self::icon_kses() ); ?>
 			<?php endif; ?>
 			<?php echo esc_html( $args['text'] ); ?>
 		<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- $tag is a safe internal value ('a' or 'button'). ?>
@@ -81,39 +81,47 @@ class StoreDash_Admin_Components {
 	}
 
 	/**
-	 * Render a badge
+	 * Allowed markup for a button icon: the inline SVG drawing elements and
+	 * attributes the admin page's icons use.
 	 *
-	 * @param array $args Badge arguments
-	 * @param bool  $echo Whether to echo or return
-	 * @return string|void
+	 * wp_kses_post() cannot be used for icons — WordPress's 'post' allow-list
+	 * has no SVG elements, so it strips the whole icon. Attribute names are
+	 * lowercase because kses matches them case-insensitively against
+	 * lowercase keys (`viewBox` is checked as `viewbox`).
+	 *
+	 * @return array
 	 */
-	public static function badge( $args = array(), $echo = true ) {
-		$defaults = array(
-			'text'    => '',
-			'variant' => 'primary', // primary, attribute, taxonomy, custom
+	private static function icon_kses() {
+		return array(
+			'svg'      => array(
+				'width'        => true,
+				'height'       => true,
+				'viewbox'      => true,
+				'fill'         => true,
+				'stroke'       => true,
+				'stroke-width' => true,
+			),
+			'path'     => array(
+				'd' => true,
+			),
+			'polyline' => array(
+				'points' => true,
+			),
+			'rect'     => array(
+				'x'      => true,
+				'y'      => true,
+				'width'  => true,
+				'height' => true,
+				'rx'     => true,
+				'ry'     => true,
+			),
+			'line'     => array(
+				'x1' => true,
+				'y1' => true,
+				'x2' => true,
+				'y2' => true,
+			),
 		);
-
-		$args = wp_parse_args( $args, $defaults );
-
-		$classes = array( 'storedash-wp-badge' );
-		if ( $args['variant'] !== 'primary' ) {
-			$classes[] = 'storedash-wp-badge-' . $args['variant'];
-		}
-
-		ob_start();
-		?>
-		<span class="<?php echo esc_attr( implode( ' ', $classes ) ); ?>">
-			<?php echo esc_html( $args['text'] ); ?>
-		</span>
-		<?php
-		$output = ob_get_clean();
-
-		if ( $echo ) {
-			// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- $output is an ob_get_clean() HTML string whose dynamic parts are each esc_*()-escaped as they are built above.
-			echo $output;
-		} else {
-			return $output;
-		}
 	}
 
 	/**
@@ -172,106 +180,4 @@ class StoreDash_Admin_Components {
 			return $output;
 		}
 	}
-
-	/**
-	 * Render a stat item
-	 *
-	 * @param string|int $value Stat value
-	 * @param string     $label Stat label
-	 * @param bool       $echo Whether to echo or return
-	 * @return string|void
-	 */
-	public static function stat( $value, $label, $echo = true ) {
-		ob_start();
-		?>
-		<div class="storedash-wp-stat">
-			<div class="storedash-wp-stat__value"><?php echo esc_html( $value ); ?></div>
-			<div class="storedash-wp-stat__label"><?php echo esc_html( $label ); ?></div>
-		</div>
-		<?php
-		$output = ob_get_clean();
-
-		if ( $echo ) {
-			// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- $output is an ob_get_clean() HTML string whose dynamic parts are each esc_*()-escaped as they are built above.
-			echo $output;
-		} else {
-			return $output;
-		}
-	}
-
-	/**
-	 * Render an empty state
-	 *
-	 * @param array $args Empty state arguments
-	 * @param bool  $echo Whether to echo or return
-	 * @return string|void
-	 */
-	public static function empty_state( $args = array(), $echo = true ) {
-		$defaults = array(
-			'icon'        => '',
-			'title'       => __( 'No items found', 'storedash' ),
-			'description' => '',
-			'action'      => '',
-		);
-
-		$args = wp_parse_args( $args, $defaults );
-
-		ob_start();
-		?>
-		<div class="storedash-wp-empty-state">
-			<?php if ( $args['icon'] ) : ?>
-				<div class="storedash-wp-empty-state__icon">
-					<?php echo wp_kses_post( $args['icon'] ); ?>
-				</div>
-			<?php endif; ?>
-
-			<h3 class="storedash-wp-empty-state__title"><?php echo esc_html( $args['title'] ); ?></h3>
-
-			<?php if ( $args['description'] ) : ?>
-				<p class="storedash-wp-empty-state__description"><?php echo esc_html( $args['description'] ); ?></p>
-			<?php endif; ?>
-
-			<?php if ( $args['action'] ) : ?>
-				<div class="storedash-wp-empty-state__action">
-					<?php echo wp_kses_post( $args['action'] ); ?>
-				</div>
-			<?php endif; ?>
-		</div>
-		<?php
-		$output = ob_get_clean();
-
-		if ( $echo ) {
-			// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- $output is an ob_get_clean() HTML string whose dynamic parts are each esc_*()-escaped as they are built above.
-			echo $output;
-		} else {
-			return $output;
-		}
-	}
-
-	/**
-	 * Render a spinner
-	 *
-	 * @param string $size Size: small, medium, large
-	 * @param bool   $echo Whether to echo or return
-	 * @return string|void
-	 */
-	public static function spinner( $size = 'medium', $echo = true ) {
-		$class = 'storedash-wp-spinner';
-
-		if ( $size === 'small' ) {
-			$class .= ' storedash-wp-spinner--small';
-		} elseif ( $size === 'large' ) {
-			$class .= ' storedash-wp-spinner--large';
-		}
-
-		$output = sprintf( '<div class="%s"></div>', esc_attr( $class ) );
-
-		if ( $echo ) {
-			// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- $output is an ob_get_clean() HTML string whose dynamic parts are each esc_*()-escaped as they are built above.
-			echo $output;
-		} else {
-			return $output;
-		}
-	}
 }
-

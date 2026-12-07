@@ -6,8 +6,11 @@
  * `Config::is_feature_active('free_shipping_bar')` AND the threshold is > 0.
  *
  * Classic cart / checkout: echoed on `woocommerce_before_cart` /
- * `woocommerce_before_checkout_form` and refreshed through WooCommerce's
- * fragment filters (`.storedash-fs-bar` key). Block cart / checkout: the
+ * `woocommerce_before_checkout_form`. Classic checkout refreshes through
+ * WooCommerce's fragment filters (`.storedash-fs-bar` key). Classic cart
+ * refreshes through cart.js's own form swap: an inert fresh copy of the bar
+ * rides inside the cart form (`woocommerce_cart_actions`) and a small inline
+ * script puts it in place on `updated_wc_div`. Block cart / checkout: the
  * initial markup is printed in `wp_footer` inside a `<template>` and
  * `assets/js/checkout-bar.js` inserts it above the block and recomputes from
  * the `wc/store/cart` data store on every cart change.
@@ -48,6 +51,11 @@ class Free_Shipping_Bar {
 	 * Template id for the block insert.
 	 */
 	const TEMPLATE_ID = 'storedash-fs-bar-tpl';
+
+	/**
+	 * Class of the inert fresh copy carried inside the classic cart form.
+	 */
+	const REFRESH_CLASS = 'storedash-fs-bar-fresh';
 
 	/**
 	 * Group config.
@@ -91,6 +99,7 @@ class Free_Shipping_Bar {
 
 		add_action( 'wp_enqueue_scripts', array( $this, 'prepare_page' ), 20 );
 		add_action( 'woocommerce_before_cart', array( $this, 'render_cart' ), 10 );
+		add_action( 'woocommerce_cart_actions', array( $this, 'render_cart_refresh_source' ), 10 );
 		add_action( 'woocommerce_before_checkout_form', array( $this, 'render_checkout' ), 10 );
 		add_filter( 'woocommerce_add_to_cart_fragments', array( $this, 'add_fragment' ) );
 		add_filter( 'woocommerce_update_order_review_fragments', array( $this, 'add_fragment' ) );
@@ -112,6 +121,11 @@ class Free_Shipping_Bar {
 			wp_enqueue_style( self::HANDLE, STOREDASH_URL . 'assets/css/checkout-bar.css', array(), STOREDASH_VERSION );
 
 			if ( ! $this->is_blocks ) {
+				if ( 'cart' === $this->surface() ) {
+					// Rides on WooCommerce's own cart script: no cart.js, no AJAX
+					// cart updates, nothing to refresh.
+					wp_add_inline_script( 'wc-cart', $this->cart_refresh_script() );
+				}
 				return;
 			}
 			wp_enqueue_script( self::HANDLE, STOREDASH_URL . 'assets/js/checkout-bar.js', array(), STOREDASH_VERSION, true );
@@ -126,6 +140,32 @@ class Free_Shipping_Bar {
 	 */
 	public function render_cart(): void {
 		$this->echo_for( 'cart' );
+	}
+
+	/**
+	 * `woocommerce_cart_actions`: an inert, freshly rendered copy of the bar
+	 * inside the classic cart form.
+	 *
+	 * The bar itself prints on `woocommerce_before_cart`, outside the two
+	 * regions WooCommerce's cart.js swaps after an AJAX cart update
+	 * (`.woocommerce-cart-form` and `.cart_totals`), so on its own it keeps
+	 * showing the amount from page load. This hook fires inside the form:
+	 * every swap brings a copy rendered from the updated cart, and
+	 * cart_refresh_script() puts it in place. Same conditions as the bar.
+	 */
+	public function render_cart_refresh_source(): void {
+		try {
+			if ( ! $this->shows_on( 'cart' ) || $this->is_order_received() ) {
+				return;
+			}
+			$markup = $this->render();
+			if ( '' === $markup ) {
+				return;
+			}
+			echo '<template class="' . esc_attr( self::REFRESH_CLASS ) . '">' . $markup . '</template>'; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- render() escapes every merchant value.
+		} catch ( \Throwable $e ) {
+			$this->log_once( $e );
+		}
 	}
 
 	/**
@@ -312,6 +352,38 @@ class Free_Shipping_Bar {
 		}
 
 		return implode( ';', $vars );
+	}
+
+	/**
+	 * Inline script for the classic cart: after cart.js has swapped the cart
+	 * form (`updated_wc_div`), replace the bar with the fresh copy that came
+	 * with it (see render_cart_refresh_source()). Display only; a no-op when
+	 * either node is missing (emptied cart, themes without the hook).
+	 *
+	 * @return string
+	 */
+	private function cart_refresh_script(): string {
+		$bar    = '.' . self::CSS_CLASS;
+		$source = 'template.' . self::REFRESH_CLASS;
+
+		return implode(
+			"\n",
+			array(
+				'( function ( $ ) {',
+				'	if ( ! $ ) {',
+				'		return;',
+				'	}',
+				'	$( document.body ).on( \'updated_wc_div\', function () {',
+				'		var source = document.querySelector( \'' . $source . '\' );',
+				'		var fresh = source && source.content ? source.content.querySelector( \'' . $bar . '\' ) : null;',
+				'		var bar = document.querySelector( \'' . $bar . '\' );',
+				'		if ( fresh && bar && bar.parentNode ) {',
+				'			bar.parentNode.replaceChild( fresh.cloneNode( true ), bar );',
+				'		}',
+				'	} );',
+				'} )( window.jQuery );',
+			)
+		);
 	}
 
 	/**

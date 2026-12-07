@@ -13,33 +13,7 @@ use PHPUnit\Framework\TestCase;
 use StoreDash\Discounts\Engine\Discount_Resolver;
 use WC_Product;
 
-/**
- * Matcher double for the resolver: applicability keyed by discount id
- * (missing key = applies).
- */
-final class Resolver_Fake_Matcher {
-
-	/** @var array<int,bool> */
-	public $applies_map = array();
-
-	public function discount_applies_to_product( $discount, $product ) {
-		$id = isset( $discount->id ) ? (int) $discount->id : 0;
-		return array_key_exists( $id, $this->applies_map ) ? $this->applies_map[ $id ] : true;
-	}
-}
-
-/**
- * DB-handler double returning a fixed active-discount list.
- */
-final class Resolver_Fake_DB {
-
-	/** @var array */
-	public $discounts = array();
-
-	public function get_active_discounts( $rule_type = null ) {
-		return $this->discounts;
-	}
-}
+require_once __DIR__ . '/resolver-doubles.php'; // Resolver_Fake_Matcher, Resolver_Fake_DB.
 
 /**
  * @covers \StoreDash\Discounts\Engine\Discount_Resolver
@@ -179,6 +153,27 @@ class Discount_ResolverTest extends TestCase {
 		);
 		$result = $resolver->resolve( $this->product( 100 ) );
 		$this->assertSame( 1, (int) $result->discount->id );
+
+		// Beating priority 11 alone would also pass if null were read as 0.
+		// Pin it to exactly ten: 5 and 9 outrank it, 10 ties with it (the bigger
+		// saving then wins), 11 loses to it. Both list orders, so the null rule
+		// is judged both as the challenger and as the current best.
+		$cases = array(
+			'priority 5 outranks a null priority'            => array( 5, 2 ),
+			'priority 9 outranks a null priority'            => array( 9, 2 ),
+			'priority 10 ties with null: bigger saving wins' => array( 10, 2 ),
+			'a null priority outranks priority 11'           => array( 11, 1 ),
+		);
+		foreach ( $cases as $label => $case ) {
+			$rules = array(
+				$this->discount( array( 'id' => 1, 'priority' => null, 'amount' => '10.00' ) ),
+				$this->discount( array( 'id' => 2, 'priority' => $case[0], 'amount' => '50.00' ) ),
+			);
+			foreach ( array( $rules, array_reverse( $rules ) ) as $ordered ) {
+				$result = $this->make_resolver( $ordered )->resolve( $this->product( 100 ) );
+				$this->assertSame( $case[1], (int) $result->discount->id, $label );
+			}
+		}
 	}
 
 	public function test_suppression_ceiling_kills_lower_priority_but_tie_survives() {
@@ -192,6 +187,32 @@ class Discount_ResolverTest extends TestCase {
 		$result = $resolver->resolve( $this->product( 100 ) );
 		// id 3 suppressed (5 > ceiling 2); tie between 1 and 2 → best saving wins.
 		$this->assertSame( 2, (int) $result->discount->id );
+	}
+
+	/**
+	 * The test above cannot see the ceiling at work: id 3 (priority 5) loses to
+	 * the priority-2 rules on rank alone. Here the flagged rule matches the
+	 * product but cannot lower its price (5% off regular 100 = 95, above the
+	 * sale price 90), so the only thing between the shopper and the 50% rule is
+	 * the ceiling: a matching flagged rule shuts lower priorities out even when
+	 * it gives nothing itself.
+	 */
+	public function test_suppression_ceiling_kills_lower_priority_when_flagged_rule_gives_no_price_cut() {
+		$flagged = array( 'id' => 1, 'priority' => 2, 'amount' => '5.00' );
+		$lower   = $this->discount( array( 'id' => 3, 'priority' => 5, 'amount' => '50.00' ) );
+
+		// Control: same rules without the flag → the 50% rule wins at 50.
+		$resolver = $this->make_resolver( array( $this->discount( $flagged ), $lower ) );
+		$result   = $resolver->resolve( $this->product( 100, 90 ) );
+		$this->assertSame( 3, (int) $result->discount->id );
+		$this->assertSame( 50.0, $result->unit_price );
+
+		// Flag set → ceiling 2 suppresses id 3 and the flagged rule itself gives
+		// nothing, so there is no winner (the shopper pays the sale price).
+		$resolver = $this->make_resolver(
+			array( $this->discount( array_merge( $flagged, array( 'disable_lower_priority' => '1' ) ) ), $lower )
+		);
+		$this->assertNull( $resolver->resolve( $this->product( 100, 90 ) ) );
 	}
 
 	// ── Price basis (apply_to_sale_price) ───────────────────────────────
@@ -267,6 +288,19 @@ class Discount_ResolverTest extends TestCase {
 		);
 		$result = $resolver->resolve( $this->product( 1000 ) );
 		$this->assertSame( 670.0, $result->unit_price ); // 1000 * 0.67 = 670, round(…, 0)
+
+		// 670 comes out the same at 0 and at 2 decimals, so it does not show
+		// which setting was used. 1005 * 0.67 = 673.35 does: 673 on a
+		// zero-decimal store, 673.35 on a two-decimal one.
+		$result = $resolver->resolve( $this->product( 1005, '', 102 ) );
+		$this->assertSame( 673.0, $result->unit_price );
+
+		$GLOBALS['__test_price_decimals'] = 2;
+		$resolver                         = $this->make_resolver(
+			array( $this->discount( array( 'amount' => '33.00' ) ) )
+		);
+		$result = $resolver->resolve( $this->product( 1005, '', 102 ) );
+		$this->assertSame( 673.35, $result->unit_price );
 	}
 
 	public function test_zero_regular_price_never_matches() {

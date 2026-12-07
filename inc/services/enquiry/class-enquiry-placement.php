@@ -85,11 +85,11 @@ class Enquiry_Placement {
 	 * Constructor.
 	 */
 	public function __construct() {
-		// Registered ahead of Widgets_Manager (priority 10) so the handles
-		// exist even when Elementor is not installed — Widgets_Manager is only
-		// loaded at all when `elementor/loaded` has fired, so it cannot be the
-		// sole registrar. Re-registering an existing handle is a no-op, so the
-		// two paths coexist safely.
+		// The ONLY registrar of the enquiry style and script, for every
+		// placement and for the Elementor widget alike: this class is always
+		// loaded, while Widgets_Manager only exists when `elementor/loaded`
+		// has fired. Priority 5 so the handles exist before anything enqueues
+		// them.
 		add_action( 'wp_enqueue_scripts', array( $this, 'register_assets' ), 5 );
 
 		// Resolve eligibility and enqueue while the head is still open. Doing
@@ -151,6 +151,11 @@ class Enquiry_Placement {
 						'error_email'   => __( 'Please enter a valid email address.', 'storedash' ),
 						'error_name'    => __( 'Please enter your name.', 'storedash' ),
 						'error_message' => __( 'Please enter a message.', 'storedash' ),
+						// Fallbacks for an Elementor widget whose own
+						// "submitting" / "success" texts were left empty; every
+						// other placement always prints both on the form.
+						'submitting'    => __( 'Sending...', 'storedash' ),
+						'success'       => __( 'Thank you! Your enquiry has been submitted.', 'storedash' ),
 					),
 				)
 			);

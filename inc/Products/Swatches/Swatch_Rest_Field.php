@@ -32,7 +32,10 @@ if ( ! defined( 'ABSPATH' ) ) {
  * `rest_request_before_callbacks` (guard_request): errors come back as real
  * 409/400 responses, `image_src` is resolved to `image_id` there, and the
  * request carries the sanitized value on to WooCommerce. A batch is validated
- * as a whole: one bad swatch rejects the batch before anything is written.
+ * as a whole: one bad swatch rejects the batch before any term is written.
+ * Resolving `image_src` can sideload an image while the batch is still being
+ * checked; images sideloaded for a request that ends up rejected are deleted
+ * again, so a rejected request leaves no new attachment behind.
  *
  * @since 1.29.0
  */
@@ -67,6 +70,14 @@ class Swatch_Rest_Field {
 	 * @var callable
 	 */
 	private $attachment_check;
+
+	/**
+	 * Attachment ids sideloaded by resolve_image_src() since guard_request()
+	 * started validating the current request. Deleted when it is rejected.
+	 *
+	 * @var int[]
+	 */
+	private $fresh_sideloads = array();
 
 	/**
 	 * Constructor.
@@ -148,6 +159,9 @@ class Swatch_Rest_Field {
 			return self::no_provider();
 		}
 
+		// Only images sideloaded for this request are removed when it is rejected.
+		$this->fresh_sideloads = array();
+
 		$batch = array();
 		foreach ( $targets as $target ) {
 			list( $action, $index ) = $target;
@@ -155,6 +169,7 @@ class Swatch_Rest_Field {
 			if ( null === $action ) {
 				$prepared = $this->normalize_payload( $request->get_param( self::FIELD ) );
 				if ( is_wp_error( $prepared ) ) {
+					$this->discard_fresh_sideloads();
 					return $prepared;
 				}
 				$request->set_param( self::FIELD, $prepared );
@@ -167,6 +182,7 @@ class Swatch_Rest_Field {
 			$item     = $batch[ $action ][ $index ];
 			$prepared = $this->normalize_payload( $item[ self::FIELD ] );
 			if ( is_wp_error( $prepared ) ) {
+				$this->discard_fresh_sideloads();
 				$data         = (array) $prepared->get_error_data();
 				$data['item'] = array(
 					'action' => $action,
@@ -187,7 +203,22 @@ class Swatch_Rest_Field {
 			$request->set_param( $action, $items );
 		}
 
+		// Accepted: the sideloaded images now belong to the swatches.
+		$this->fresh_sideloads = array();
+
 		return $response;
+	}
+
+	/**
+	 * Delete the images sideloaded for a request that guard_request() rejects.
+	 * Attachments that were only reused (already in the library, or sideloaded
+	 * by an earlier request) are never tracked, so never deleted.
+	 */
+	private function discard_fresh_sideloads(): void {
+		foreach ( $this->fresh_sideloads as $attachment_id ) {
+			wp_delete_attachment( $attachment_id, true );
+		}
+		$this->fresh_sideloads = array();
 	}
 
 	/**
@@ -385,6 +416,11 @@ class Swatch_Rest_Field {
 				if ( is_wp_error( $id ) ) {
 					return $id;
 				}
+				// The URL can resolve to any media-library file (a PDF, a video):
+				// hold it to the same image check as `image_id`.
+				if ( ! call_user_func( $this->attachment_check, (int) $id ) ) {
+					return self::invalid( 'storedash_invalid_swatch_image', __( 'image_src is not an image.', 'storedash' ) );
+				}
 				$data['image_id'] = (int) $id;
 			}
 		}
@@ -441,6 +477,8 @@ class Swatch_Rest_Field {
 				sprintf( __( 'Could not download the swatch image: %s', 'storedash' ), $sideloaded->get_error_message() )
 			);
 		}
+
+		$this->fresh_sideloads[] = (int) $sideloaded;
 
 		return (int) $sideloaded;
 	}

@@ -713,12 +713,22 @@ class Card_Ledger {
 	/**
 	 * Update card columns.
 	 *
+	 * Only ever called inside a ledger transaction, after the ledger row was
+	 * inserted: a failed UPDATE must fail the whole transaction, or the row
+	 * (with its `balance_after`) would be committed for a card that never
+	 * changed. 0 rows changed is not a failure.
+	 *
 	 * @param int   $id     Card id.
 	 * @param array $fields Column => value.
+	 * @throws \RuntimeException When the UPDATE fails; callers roll back and return WP_Error `storedash_gift_card_db`.
 	 */
 	protected function db_update_card( int $id, array $fields ): void {
 		global $wpdb;
-		$wpdb->update( $this->cards_table, $fields, array( 'id' => $id ), $this->formats( $fields ), array( '%d' ) );
+		$ok = $wpdb->update( $this->cards_table, $fields, array( 'id' => $id ), $this->formats( $fields ), array( '%d' ) );
+		if ( false === $ok ) {
+			\StoreDash_Helpers::log_message( 'Gift card update failed: ' . $wpdb->last_error, 'error', array( 'card_id' => $id ) );
+			throw new \RuntimeException( (string) $wpdb->last_error ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- DB error text; caught inside the ledger and returned as WP_Error, never echoed as HTML.
+		}
 	}
 
 	/**

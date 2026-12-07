@@ -22,7 +22,7 @@ if ( ! defined( 'ABSPATH' ) ) {
  * - `storedash/v1/swatches/*` routes
  * - Store API product extension `storedash_swatches`
  *
- * Everything is inert (null / `[]` / 409) when neither plugin is active.
+ * Everything is inert (null / `{}` / 409) when neither plugin is active.
  *
  * @since 1.29.0
  */

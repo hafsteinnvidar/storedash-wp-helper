@@ -80,15 +80,34 @@ class Gift_Card_ExclusionsTest extends TestCase {
 	}
 
 	public function test_storedash_discounts_skip_gift_cards() {
-		$matcher  = new Gift_Card_Test_Discount_Matcher();
+		$matcher = new Gift_Card_Test_Discount_Matcher();
+		// A store-wide rule matches every product, so only the gift-card guard
+		// in Discount_Matcher can make it miss. (A 'product' rule with no
+		// targets matches nothing and would pass with the guard removed.)
 		$discount = (object) array(
-			'rule_type'       => 'product',
+			'rule_type'       => 'store_wide',
 			'target_ids'      => '',
 			'exclude_ids'     => '',
 			'disable_on_sale' => 0,
 			'priority'        => 10,
 		);
 		$this->assertFalse( $matcher->discount_applies_to_product( $discount, $this->variation_of_gift_card() ) );
+		$this->assertFalse( $matcher->discount_applies_to_product( $discount, new WC_Product( self::GIFT_PARENT ) ), 'the gift card parent itself is skipped too' );
+		$this->assertTrue( $matcher->discount_applies_to_product( $discount, new WC_Product( self::PLAIN ) ), 'control: rule matches non-gift products' );
+	}
+
+	public function test_a_rule_that_targets_the_gift_card_by_id_still_skips_it() {
+		$matcher  = new Gift_Card_Test_Discount_Matcher();
+		$discount = (object) array(
+			'rule_type'       => 'product',
+			'target_ids'      => self::GIFT_PARENT . ',' . self::PLAIN,
+			'exclude_ids'     => '',
+			'disable_on_sale' => 0,
+			'priority'        => 10,
+		);
+		$this->assertFalse( $matcher->discount_applies_to_product( $discount, $this->variation_of_gift_card() ), 'targeted through its parent id' );
+		$this->assertFalse( $matcher->discount_applies_to_product( $discount, new WC_Product( self::GIFT_PARENT ) ), 'targeted directly' );
+		$this->assertTrue( $matcher->discount_applies_to_product( $discount, new WC_Product( self::PLAIN ) ), 'control: the same rule matches its non-gift target' );
 	}
 
 	public function test_rewards_credit_earn_skips_gift_cards_but_spend_allows_them() {

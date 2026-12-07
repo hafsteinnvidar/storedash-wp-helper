@@ -1005,9 +1005,9 @@ class LedgerTest extends TestCase {
 			'created_at'   => '2026-09-11 16:00:00',
 			'revision'     => '1757606400000000',
 		);
-		$this->assertSame( '1757606400000000', \StoreDash\Credit\Money::format_row( $row, '1043', 0 )['revision'] );
+		$this->assertSame( '1757606400000000', \StoreDash\Credit\Money::format_row( $row, '999999', 0 )['revision'] );
 
 		unset( $row->revision );
-		$this->assertArrayNotHasKey( 'revision', \StoreDash\Credit\Money::format_row( $row, '1043', 0 ), 'pre-column rows: no key, the mirror applies them unguarded' );
+		$this->assertArrayNotHasKey( 'revision', \StoreDash\Credit\Money::format_row( $row, '999999', 0 ), 'pre-column rows: no key, the mirror applies them unguarded' );
 	}
 }

@@ -5,7 +5,12 @@
  * Route registration / permission callbacks are WordPress glue verified on a live
  * store; this test pins the branch logic: predefined provider (4-arg extension
  * call, lowercased slug), custom provider + link (5-arg call, casing preserved),
- * the idempotency guard, and the legacy meta fallback.
+ * and the idempotency guard.
+ *
+ * NOT covered here: the legacy meta fallback. The wc_st_add_tracking_number()
+ * stub at the bottom of this file makes the extension "installed" for every
+ * test in the suite's process, so that branch cannot run here. It is pinned in
+ * Shipment_Tracking_Legacy_Meta_FallbackTest.php (own process, no extension).
  *
  * @package StoreDash\Tests
  */

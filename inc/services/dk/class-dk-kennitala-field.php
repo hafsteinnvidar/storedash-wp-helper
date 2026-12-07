@@ -11,8 +11,11 @@
  *     Block checkout has no per-field ordering, so the field joins the address
  *     form there.
  *   - Icelandic addresses only: for any other billing country the field is
- *     hidden (classic, JS) and never required; a value typed anyway is kept
- *     when it passes the checksum and dropped otherwise.
+ *     hidden (classic, JS) and never required; a value posted anyway (typed
+ *     before the country changed, or prefilled into the hidden input) is
+ *     dropped. On classic checkout WooCommerce core also copies every posted
+ *     `billing_*` field to `_billing_*` order meta; when the field is ours
+ *     that `_billing_kennitala` copy is removed together with a dropped value.
  *   - Saved under ONE key, `billing_kennitala` (`DK_Kennitala::META_KEY`), on
  *     the order and the customer, whichever checkout produced it. The
  *     storedash-worker invoice builder reads that key.
@@ -59,6 +62,15 @@ class DK_Kennitala_Field {
 	 * @var string|null
 	 */
 	private $block_conflict = null;
+
+	/**
+	 * True once add_classic_field() has added OUR field in this request.
+	 * Stays false when another plugin owns the kennitala billing field — its
+	 * `_billing_*` order meta is then not ours to remove.
+	 *
+	 * @var bool
+	 */
+	private $classic_field_added = false;
 
 	/**
 	 * Hook everything up — only when the mode is not off.
@@ -113,6 +125,7 @@ class DK_Kennitala_Field {
 			}
 		}
 
+		$this->classic_field_added            = true;
 		$fields['billing'][ self::FIELD_KEY ] = array(
 			'type'              => 'text',
 			'label'             => __( 'Kennitala', 'storedash' ),
@@ -164,6 +177,16 @@ class DK_Kennitala_Field {
 		$value = $this->posted_value( $data );
 		if ( '' !== $value && $order instanceof \WC_Order ) {
 			$order->update_meta_data( self::FIELD_KEY, $value );
+		}
+
+		// A posted value we drop (foreign billing country, bad checksum) is still
+		// on the order: WC_Checkout::create_order() has already copied the raw
+		// post to `_billing_kennitala`, the first key the invoice builder reads.
+		// Remove that copy too — only for our own field, and only when something
+		// was posted. A kept (valid, Icelandic) value is left exactly as core wrote it.
+		$posted = is_array( $data ) && isset( $data[ self::FIELD_KEY ] ) ? $data[ self::FIELD_KEY ] : '';
+		if ( '' === $value && '' !== $posted && $this->classic_field_added && $order instanceof \WC_Order ) {
+			$order->delete_meta_data( '_' . self::FIELD_KEY );
 		}
 	}
 

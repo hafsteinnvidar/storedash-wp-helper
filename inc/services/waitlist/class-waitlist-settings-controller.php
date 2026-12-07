@@ -340,7 +340,7 @@ class Waitlist_Settings_Controller {
 		$parent_id = (int) $wpdb->get_var(
 			"SELECT parent.ID
 			 FROM {$lookup} l
-			 INNER JOIN {$wpdb->posts} v ON v.ID = l.product_id AND v.post_type = 'product_variation'
+			 INNER JOIN {$wpdb->posts} v ON v.ID = l.product_id AND v.post_type = 'product_variation' AND v.post_status = 'publish'
 			 INNER JOIN {$wpdb->posts} parent ON parent.ID = v.post_parent
 			 WHERE l.stock_status = 'outofstock'
 			   AND parent.post_status = 'publish'

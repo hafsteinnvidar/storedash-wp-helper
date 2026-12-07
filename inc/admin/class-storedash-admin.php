@@ -36,7 +36,6 @@ class StoreDash_Admin {
 
 		// AJAX handlers for diagnostics
 		add_action( 'wp_ajax_storedash_wp_run_diagnostics', array( $this, 'ajax_run_diagnostics' ) );
-		add_action( 'wp_ajax_storedash_wp_get_system_info', array( $this, 'ajax_get_system_info' ) );
 		add_action( 'wp_ajax_storedash_wp_copy_system_info', array( $this, 'ajax_copy_system_info' ) );
 		add_action( 'wp_ajax_storedash_wp_download_system_info', array( $this, 'ajax_download_system_info' ) );
 		add_action( 'wp_ajax_storedash_wp_export_system_info', array( $this, 'ajax_export_system_info' ) );
@@ -587,10 +586,6 @@ class StoreDash_Admin {
 									<td><code><?php echo esc_html( $system_info['network_info']['server_ip'] ); ?></code></td>
 								</tr>
 								<tr>
-									<td><strong><?php esc_html_e( 'Outbound IP', 'storedash' ); ?></strong></td>
-									<td><code><?php echo esc_html( $system_info['network_info']['outbound_ip'] ); ?></code> <span style="color: #6b7280; font-size: 12px;"><?php esc_html_e( '(not checked on page load to avoid slowdown)', 'storedash' ); ?></span></td>
-								</tr>
-								<tr>
 									<td><strong><?php esc_html_e( 'cURL Enabled', 'storedash' ); ?></strong></td>
 									<td><?php echo $system_info['network_info']['curl_enabled'] ? '<span class="storedash-wp-text-success">✓ ' . esc_html__( 'Yes', 'storedash' ) . '</span>' : '<span class="storedash-wp-text-warning">✗ ' . esc_html__( 'No', 'storedash' ) . '</span>'; ?></td>
 								</tr>
@@ -1017,9 +1012,11 @@ class StoreDash_Admin {
 	/**
 	 * AJAX handler for testing webhook connectivity.
 	 *
-	 * Sends a signed cart.test event to the cart webhook URL so the Go sync
-	 * service can verify the HMAC signature. A successful 200 means the secret
-	 * matches and the endpoint is reachable.
+	 * Sends a signed cart.test event to the cart webhook URL. A 2xx answer
+	 * only proves the endpoint is reachable and accepted the request: the
+	 * default URL is a webhook gateway that answers before the sync service
+	 * checks the HMAC signature, so a rejected signature never comes back
+	 * here. Only an endpoint that verifies synchronously can answer 401/403.
 	 */
 	public function ajax_test_webhook() {
 		check_ajax_referer( 'storedash-wp-admin', 'nonce', false ) || wp_send_json_error( array( 'message' => __( 'Security check failed', 'storedash' ) ) );
@@ -1038,9 +1035,11 @@ class StoreDash_Admin {
 			return;
 		}
 
+		// The event name goes under `action`: that is the key the cart webhook
+		// receiver reads, and the one every real cart webhook uses.
 		$payload = wp_json_encode(
 			array(
-				'event'     => 'cart.test',
+				'action'    => 'cart.test',
 				'store_id'  => (int) $store_id,
 				'test'      => true,
 				'timestamp' => gmdate( 'c' ),
@@ -1078,7 +1077,7 @@ class StoreDash_Admin {
 		if ( $status_code >= 200 && $status_code < 300 ) {
 			wp_send_json_success(
 				array(
-					'message'     => __( 'Webhook test successful — signature verified', 'storedash' ),
+					'message'     => __( 'Test webhook delivered — the endpoint accepted it, so your store can reach Storedash. The signature may only be checked after delivery, so this alone does not prove the webhook secret matches. If carts still do not appear in Storedash, re-push config from the dashboard.', 'storedash' ),
 					'status_code' => $status_code,
 				)
 			);
@@ -1358,7 +1357,12 @@ class StoreDash_Admin {
 	// ========== REST API ENDPOINTS METHODS ==========
 
 	/**
-	 * Get all StoreDash REST API endpoints
+	 * Get the Storedash REST API endpoints shown in the health table.
+	 *
+	 * A sample of the plugin's routes, not all of them. Every entry must be a
+	 * static route some register_rest_route() call creates, listed with the
+	 * method and auth requirement it is registered with: a route that is not
+	 * registered shows as "Not Found" and fails "Check All Endpoints".
 	 *
 	 * @return array
 	 */
@@ -1390,16 +1394,6 @@ class StoreDash_Admin {
 				'description'   => __( 'Plugin verification with webhook status', 'storedash' ),
 			),
 
-			// Products Endpoints
-			array(
-				'group'         => __( 'Products', 'storedash' ),
-				'name'          => 'Products List',
-				'route'         => '/storedash/v1/products',
-				'method'        => 'GET',
-				'auth_required' => true,
-				'description'   => __( 'List and manage products', 'storedash' ),
-			),
-
 			// Discounts Endpoints
 			array(
 				'group'         => __( 'Discounts', 'storedash' ),
@@ -1418,17 +1412,6 @@ class StoreDash_Admin {
 				'description'   => __( 'Sync discount rules from Supabase', 'storedash' ),
 			),
 
-			// Subscriptions Endpoints (conditional)
-			array(
-				'group'         => __( 'Subscriptions', 'storedash' ),
-				'name'          => 'Subscriptions',
-				'route'         => '/storedash/v1/subscriptions',
-				'method'        => 'GET',
-				'auth_required' => true,
-				'description'   => __( 'WooCommerce Subscriptions (if plugin active)', 'storedash' ),
-				'conditional'   => ! class_exists( 'WC_Subscriptions' ),
-			),
-
 			// Media Endpoints
 			array(
 				'group'         => __( 'Media', 'storedash' ),
@@ -1437,14 +1420,6 @@ class StoreDash_Admin {
 				'method'        => 'GET',
 				'auth_required' => true,
 				'description'   => __( 'Browse WordPress media library', 'storedash' ),
-			),
-			array(
-				'group'         => __( 'Media', 'storedash' ),
-				'name'          => 'Upload Media',
-				'route'         => '/storedash/v1/media/upload',
-				'method'        => 'POST',
-				'auth_required' => true,
-				'description'   => __( 'Upload files to media library', 'storedash' ),
 			),
 			array(
 				'group'         => __( 'Media', 'storedash' ),
@@ -1482,17 +1457,6 @@ class StoreDash_Admin {
 				'auth_required' => true,
 				'description'   => __( 'Waitlist statistics', 'storedash' ),
 			),
-
-			// Integrations Endpoints
-			array(
-				'group'         => __( 'Integrations', 'storedash' ),
-				'name'          => 'Integrations List',
-				'route'         => '/storedash/v1/integrations',
-				'method'        => 'GET',
-				'auth_required' => true,
-				'description'   => __( 'Available third-party integrations', 'storedash' ),
-			),
-
 		);
 
 		return $endpoints;
@@ -1505,12 +1469,10 @@ class StoreDash_Admin {
 	 * @return bool
 	 */
 	private function is_route_registered( $route ) {
-		// Ensure REST API is initialized (fires rest_api_init if not already done)
-		if ( ! did_action( 'rest_api_init' ) ) {
-			// phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- firing the WordPress core rest_api_init action to enumerate routes for diagnostics.
-			do_action( 'rest_api_init' );
-		}
-
+		// rest_get_server() initialises the REST API on first use: it creates
+		// the server and fires rest_api_init once, with the server as argument.
+		// Never fire that action by hand here — callbacks would get '' instead
+		// of the server, and every one of them would run twice.
 		$server = rest_get_server();
 		$routes = $server->get_routes();
 
@@ -1752,8 +1714,6 @@ class StoreDash_Admin {
 	 * @return array
 	 */
 	private function get_system_overview() {
-		global $wpdb;
-
 		$theme          = wp_get_theme();
 		$active_plugins = get_option( 'active_plugins', array() );
 		$plugins_list   = array();
@@ -1820,8 +1780,6 @@ class StoreDash_Admin {
 	 * @return array
 	 */
 	private function get_server_info() {
-		global $wpdb;
-
 		$server_software = isset( $_SERVER['SERVER_SOFTWARE'] ) ? sanitize_text_field( wp_unslash( $_SERVER['SERVER_SOFTWARE'] ) ) : 'Unknown';
 		$document_root   = isset( $_SERVER['DOCUMENT_ROOT'] ) ? sanitize_text_field( wp_unslash( $_SERVER['DOCUMENT_ROOT'] ) ) : ABSPATH;
 
@@ -1862,6 +1820,9 @@ class StoreDash_Admin {
 		$db_charset = $wpdb->charset;
 		$db_collate = $wpdb->collate;
 
+		// Names of the tables SHOW TABLE STATUS reports, for the existence checks below.
+		$existing_tables = array();
+
 		// Get database size
 		$db_size = 0;
 		$tables  = $wpdb->get_results( 'SHOW TABLE STATUS', ARRAY_A );
@@ -1869,22 +1830,43 @@ class StoreDash_Admin {
 			foreach ( $tables as $table ) {
 				$db_size += isset( $table['Data_length'] ) ? $table['Data_length'] : 0;
 				$db_size += isset( $table['Index_length'] ) ? $table['Index_length'] : 0;
+				if ( isset( $table['Name'] ) ) {
+					$existing_tables[ $table['Name'] ] = true;
+				}
 			}
 		}
 
-		// Check Storedash tables - all tables created by the plugin
-		// Note: woodash_carts is legacy name, storedash_carts is new name
+		// Check Storedash tables - every table StoreDash_Activator creates. Keep
+		// this list in step with the activator (and uninstall.php).
+		//
+		// The cart table has two possible names: woodash_carts on installs that
+		// predate the rename, storedash_carts otherwise. Only the one this store
+		// uses is listed, so the other never shows as "Missing".
+		$cart_table = storedash_get_cart_table_name();
+		if ( 0 === strpos( $cart_table, $wpdb->prefix ) ) {
+			$cart_table = substr( $cart_table, strlen( $wpdb->prefix ) );
+		}
 		$storedash_tables        = array(
-			'woodash_carts'              => 'Abandoned Carts (legacy)',
-			'storedash_carts'            => 'Abandoned Carts',
-			'storedash_discounts'        => 'Discount Rules',
-			'storedash_product_waitlist' => 'Product Waitlist',
+			$cart_table                   => 'woodash_carts' === $cart_table ? 'Abandoned Carts (legacy)' : 'Abandoned Carts',
+			'storedash_discounts'         => 'Discount Rules',
+			'storedash_product_waitlist'  => 'Product Waitlist',
+			'storedash_product_enquiries' => 'Product Enquiries',
+			'storedash_customer_tokens'   => 'Customer Login Tokens',
+			'storedash_credit_ledger'     => 'Rewards Credit Ledger',
+			'storedash_credit_rules'      => 'Rewards Credit Rules',
+			'storedash_gift_cards'        => 'Gift Cards',
+			'storedash_gift_card_ledger'  => 'Gift Card Ledger',
 		);
 		$storedash_tables_status = array();
 		foreach ( $storedash_tables as $table => $description ) {
 			$full_table_name = $wpdb->prefix . $table;
-			$exists          = $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $full_table_name ) ) === $full_table_name;
-			$row_count       = 0;
+			// A table named in the SHOW TABLE STATUS rows above needs no query of
+			// its own. One that is not is still looked up directly before it is
+			// called missing: that listing can be empty (no privilege) or, on a
+			// multi-database setup, come from a different database.
+			$exists    = isset( $existing_tables[ $full_table_name ] )
+				|| $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $full_table_name ) ) === $full_table_name;
+			$row_count = 0;
 			if ( $exists ) {
 				$row_count = (int) $wpdb->get_var( "SELECT COUNT(*) FROM `{$full_table_name}`" );
 			}
@@ -1915,10 +1897,6 @@ class StoreDash_Admin {
 	private function get_network_info() {
 		$server_ip = isset( $_SERVER['SERVER_ADDR'] ) ? sanitize_text_field( wp_unslash( $_SERVER['SERVER_ADDR'] ) ) : 'Unknown';
 
-		// Don't fetch outbound IP on page load - it makes external HTTP requests
-		// This will be loaded via AJAX if needed, or shown as "Click to check"
-		$outbound_ip = 'Not checked (click to check)';
-
 		$curl_info = array();
 		if ( function_exists( 'curl_version' ) ) {
 			$curl_version = curl_version();
@@ -1931,13 +1909,12 @@ class StoreDash_Admin {
 
 		return array(
 			'server_ip'       => $server_ip,
-			'outbound_ip'     => $outbound_ip,
 			'curl_enabled'    => function_exists( 'curl_version' ),
 			'curl_info'       => $curl_info,
 			'openssl_enabled' => extension_loaded( 'openssl' ),
 			'openssl_version' => extension_loaded( 'openssl' ) ? OPENSSL_VERSION_TEXT : 'Not available',
 			'allow_url_fopen' => ini_get( 'allow_url_fopen' ),
-			'ssl_verify'      => function_exists( 'curl_version' ),
+			'ssl_verify'      => StoreDash_Helpers::get_ssl_verify(),
 		);
 	}
 
@@ -1989,8 +1966,6 @@ class StoreDash_Admin {
 	 * @return array
 	 */
 	private function get_storedash_info() {
-		global $wpdb;
-
 		$webhook_url           = get_option( 'woodash_cart_webhook_url', '' );
 		$store_id              = get_option( 'woodash_store_id', '' );
 		$cart_tracking_enabled = \StoreDash\Carts\Services\Cart_Tracking::cart_tracking_enabled();
@@ -2103,21 +2078,6 @@ class StoreDash_Admin {
 	}
 
 	// ========== AJAX HANDLERS FOR SYSTEM INFO ==========
-
-	/**
-	 * AJAX handler to get system info as JSON
-	 */
-	public function ajax_get_system_info() {
-		check_ajax_referer( 'storedash-wp-admin', 'nonce', false ) || wp_send_json_error( array( 'message' => __( 'Security check failed', 'storedash' ) ) );
-
-		if ( ! current_user_can( 'manage_woocommerce' ) ) {
-			wp_send_json_error( array( 'message' => __( 'Insufficient permissions', 'storedash' ) ) );
-			return;
-		}
-
-		$system_info = $this->get_system_info();
-		wp_send_json_success( array( 'data' => $system_info ) );
-	}
 
 	/**
 	 * AJAX handler to get system info as formatted text for copying
@@ -2245,7 +2205,6 @@ class StoreDash_Admin {
 		// Network
 		$text .= "--- NETWORK & CONNECTIVITY ---\n";
 		$text .= 'Server IP: ' . $info['network_info']['server_ip'] . "\n";
-		$text .= 'Outbound IP: ' . $info['network_info']['outbound_ip'] . " (not checked on page load to avoid slowdown)\n";
 		$text .= 'cURL Enabled: ' . ( $info['network_info']['curl_enabled'] ? 'Yes' : 'No' ) . "\n";
 		if ( $info['network_info']['curl_enabled'] ) {
 			$text .= 'cURL Version: ' . $info['network_info']['curl_info']['version'] . "\n";

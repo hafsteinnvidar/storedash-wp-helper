@@ -10,7 +10,8 @@
  *   total later) and checkout fails with a notice.
  * - A retried checkout on the same order re-syncs: what the order holds per
  *   card is compared with its fee lines; differences are released and re-spent
- *   (`spend:{order}:{card}:{n}` / `release:{order}:{card}:{n}`).
+ *   (`spend:{order}:{card}:{n}` / `release:{order}:{card}:{n}`). Classic
+ *   checkout resuming a FAILED order sets it to pending after the spend.
  * - Cancelled / failed → `release` rows restore exactly what the order still
  *   holds. Failed/cancelled → paid again → re-spend (best effort, never blocks).
  * - Admin Recalculate shrank a card fee line (`storedash_payment_fees_adjusted`
@@ -145,8 +146,16 @@ class Reservation {
 	 */
 	public function on_classic_order_processed( $order_id, $posted, $order ): void {
 		$order = $order instanceof \WC_Order ? $order : wc_get_order( $order_id );
-		if ( $order instanceof \WC_Order ) {
-			$this->sync( $order, true, false );
+		if ( ! $order instanceof \WC_Order ) {
+			return;
+		}
+		// First, so a card that no longer covers its fee still fails checkout with a notice.
+		$this->sync( $order, true, false );
+		// WC_Checkout resumes a failed order without a status change (the Store API
+		// sets 'pending' first). Leave 'failed' so a later decline is a real change
+		// that releases, and an abandoned retry is cleaned up like any unpaid order.
+		if ( 'failed' === (string) $order->get_status() && ! empty( self::fees_on_order( $order ) ) ) {
+			$order->update_status( 'pending' );
 		}
 	}
 

@@ -374,7 +374,9 @@ class Opt_In_Handler {
 				return;
 			}
 
-			$email = isset( $_POST['email'] ) ? sanitize_email( wp_unslash( $_POST['email'] ) ) : '';
+			// is_string(): a crafted `email[]` is an array, which sanitize_email()
+			// cannot take (TypeError on PHP 8, not caught below).
+			$email = ( isset( $_POST['email'] ) && is_string( $_POST['email'] ) ) ? sanitize_email( wp_unslash( $_POST['email'] ) ) : '';
 
 			if ( ! is_email( $email ) ) {
 				wp_send_json_error(

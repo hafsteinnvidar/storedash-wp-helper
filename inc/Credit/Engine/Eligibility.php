@@ -92,7 +92,15 @@ class Eligibility {
 	}
 
 	/**
-	 * Whether the product carries a merchant-set sale price.
+	 * Whether the product is on a merchant-set sale right now.
+	 *
+	 * Same rule as WooCommerce's own is_on_sale(): a sale price that is set,
+	 * below the regular price and inside its schedule. WooCommerce stores a
+	 * scheduled sale's price before the sale starts and keeps it after the
+	 * sale ends; the shopper pays the regular price in both windows, so the
+	 * line is not a sale item. The fields are read directly (not through
+	 * `$product->is_on_sale()`), so `woocommerce_product_is_on_sale` filters
+	 * (Storedash dynamic discounts) never make a line a sale item.
 	 *
 	 * @param \WC_Product $product Product.
 	 * @return bool
@@ -102,7 +110,35 @@ class Eligibility {
 			return false;
 		}
 		$sale = $product->get_sale_price();
-		return ! ( '' === $sale || null === $sale || (float) $sale <= 0 );
+		if ( '' === $sale || null === $sale || (float) $sale <= 0 ) {
+			return false;
+		}
+		if ( (float) $product->get_regular_price() <= (float) $sale ) {
+			return false; // Not below the regular price: WooCommerce charges regular.
+		}
+
+		$now  = time();
+		$from = $this->sale_date_timestamp( $product, 'get_date_on_sale_from' );
+		$to   = $this->sale_date_timestamp( $product, 'get_date_on_sale_to' );
+		if ( ( $from && $from > $now ) || ( $to && $to < $now ) ) {
+			return false; // Scheduled sale not started yet, or already over.
+		}
+		return true;
+	}
+
+	/**
+	 * Unix timestamp of a product's sale schedule date, 0 when it has none.
+	 *
+	 * @param \WC_Product $product Product.
+	 * @param string      $getter  get_date_on_sale_from|get_date_on_sale_to.
+	 * @return int
+	 */
+	protected function sale_date_timestamp( $product, string $getter ): int {
+		if ( ! method_exists( $product, $getter ) ) {
+			return 0;
+		}
+		$date = $product->$getter();
+		return ( is_object( $date ) && method_exists( $date, 'getTimestamp' ) ) ? (int) $date->getTimestamp() : 0;
 	}
 
 	/**

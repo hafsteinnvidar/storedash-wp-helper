@@ -1,10 +1,16 @@
 <?php
 /**
- * `inc/Seo/fixtures/ai-bots.json` is the cross-language bot contract (plan
- * §4.7). woo-dash copies it verbatim for its AI-bot settings form, so it must
- * match the PHP maps exactly: Bot_Crawl_Logger::BOTS (UA tokens),
+ * `inc/Seo/fixtures/ai-bots.json` is the bot map (plan §4.7). It must match
+ * the PHP maps exactly: Bot_Crawl_Logger::BOTS (UA tokens),
  * Robots_Txt::ROBOTS_TOKENS (robots.txt lines), Settings::AI_BOT_SLUGS
- * (blockable slugs).
+ * (blockable slugs). That is all this test checks.
+ *
+ * It is NOT a checked contract with woo-dash. woo-dash has no copy of the
+ * file: its AI-bot settings form and "Block AI training" preset read a
+ * hand-written list of their own (`SEO_CONFIG.AI_BOTS` in woo-dash
+ * src/features/seo/config/seo.config.ts: slug, token, training), and no test
+ * in either repo compares the two, so a new bot has to be added there by hand.
+ * `kind` is read by no code: documentation only.
  *
  * @package StoreDash\Tests\Seo
  */

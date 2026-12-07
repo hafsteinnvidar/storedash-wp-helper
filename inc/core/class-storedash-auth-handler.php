@@ -29,6 +29,23 @@ class StoreDash_Auth_Handler {
 	private static $validated_keys = array();
 
 	/**
+	 * Read/write scope of each validated key, by the same cache key as
+	 * $validated_keys, so a cache hit restores the scope of the key it answers for.
+	 *
+	 * @var array<string, string>
+	 */
+	private static $validated_permissions = array();
+
+	/**
+	 * Read/write scope ('read', 'write' or 'read_write') of the consumer key
+	 * that authenticated the current request. Read by guard_route_scope() to
+	 * enforce the scope on the HTTP method the REST server actually dispatches.
+	 *
+	 * @var string|null
+	 */
+	private static $key_permissions = null;
+
+	/**
 	 * REST namespaces a consumer key may authenticate against through this
 	 * handler. Everything else (wp/v2, wc/v3, batch/v1, ...) keeps whatever
 	 * authentication WordPress / WooCommerce give it on their own.
@@ -81,10 +98,6 @@ class StoreDash_Auth_Handler {
 		// Second lock on the route scope, evaluated on the route the REST server
 		// actually dispatches (security audit 2026-10-13 #8).
 		add_filter( 'rest_pre_dispatch', array( $this, 'guard_route_scope' ), 1, 3 );
-
-		// Hook into WooCommerce auth process
-		add_action( 'woocommerce_api_auth', array( $this, 'log_auth_request' ), 5 );
-		add_filter( 'woocommerce_rest_api_valid_to_send', array( $this, 'validate_callback_connectivity' ), 10, 1 );
 
 		// Add custom endpoint for manual credential submission (fallback)
 		add_action( 'rest_api_init', array( $this, 'register_fallback_endpoints' ) );
@@ -180,6 +193,10 @@ class StoreDash_Auth_Handler {
 	 * handler is the one that authenticated the request, so cookie, WooCommerce
 	 * core key auth and the customer token bridge are untouched.
 	 *
+	 * On Storedash routes it also re-checks the key's read/write scope against
+	 * the method being dispatched, which `?_method=` / `X-HTTP-Method-Override`
+	 * can make differ from the raw request method checked at authentication.
+	 *
 	 * @since 1.24.1
 	 *
 	 * @param mixed           $result  Dispatch short-circuit value (null = continue).
@@ -194,6 +211,27 @@ class StoreDash_Auth_Handler {
 
 		$route = is_object( $request ) && method_exists( $request, 'get_route' ) ? (string) $request->get_route() : '';
 		if ( StoreDash_REST_Route::in_namespaces( $route, self::ALLOWED_NAMESPACES ) ) {
+			// The key's read/write scope was checked against the raw request method
+			// during authentication, but the REST server dispatches the method from
+			// `?_method=` / `X-HTTP-Method-Override` when present. Re-check the scope
+			// on the dispatched method so a read-only key cannot reach a write handler
+			// (helper audit 2026-12-07 MF-29).
+			if ( method_exists( $request, 'get_method' ) ) {
+				$method = strtoupper( (string) $request->get_method() );
+				if ( ! self::method_allowed_for_permission( $method, (string) self::$key_permissions ) ) {
+					StoreDash_Helpers::log_message(
+						'Consumer-key scope does not allow the dispatched method ' . $method . ' on ' . $route,
+						'warning'
+					);
+
+					return new WP_Error(
+						'storedash_rest_forbidden',
+						__( 'The API key does not have permission for this request method.', 'storedash' ),
+						array( 'status' => 403 )
+					);
+				}
+			}
+
 			return $result;
 		}
 
@@ -318,6 +356,9 @@ class StoreDash_Auth_Handler {
 		$request_method = strtoupper( StoreDash_Helpers::get_server_var( 'REQUEST_METHOD' ) );
 		$cache_key      = md5( $consumer_key . ':' . $consumer_secret . ':' . $request_method );
 		if ( array_key_exists( $cache_key, self::$validated_keys ) ) {
+			if ( self::$validated_keys[ $cache_key ] && isset( self::$validated_permissions[ $cache_key ] ) ) {
+				self::$key_permissions = self::$validated_permissions[ $cache_key ];
+			}
 			return self::$validated_keys[ $cache_key ];
 		}
 
@@ -369,17 +410,20 @@ class StoreDash_Auth_Handler {
 			return false;
 		}
 
-		// Enforce the key's read/write scope against the HTTP method, mirroring
-		// WooCommerce's own REST authentication. A read-only key must not be able to
-		// drive POST/PUT/PATCH/DELETE on storedash routes just because its user has
-		// manage_woocommerce.
+		// Enforce the key's read/write scope against the raw HTTP method. A read-only
+		// key must not be able to drive POST/PUT/PATCH/DELETE on storedash routes just
+		// because its user has manage_woocommerce. This is the early check only: the
+		// method WordPress dispatches can differ (`?_method=`, `X-HTTP-Method-Override`),
+		// so guard_route_scope() re-checks the scope on the dispatched request.
 		if ( ! self::method_allowed_for_permission( $request_method, $key_data->permissions ) ) {
 			self::$validated_keys[ $cache_key ] = false;
 			return false;
 		}
 
-		$result                             = (int) $key_data->user_id;
-		self::$validated_keys[ $cache_key ] = $result;
+		$result                                    = (int) $key_data->user_id;
+		self::$validated_keys[ $cache_key ]        = $result;
+		self::$key_permissions                     = (string) $key_data->permissions;
+		self::$validated_permissions[ $cache_key ] = self::$key_permissions;
 		return $result;
 	}
 
@@ -554,183 +598,6 @@ class StoreDash_Auth_Handler {
 			),
 			200
 		);
-	}
-
-	/**
-	 * Log WooCommerce auth requests for debugging
-	 */
-	public function log_auth_request() {
-		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- WooCommerce OAuth flow parameters
-		// Sanitize app_name before checking
-		$app_name = isset( $_GET['app_name'] ) ? sanitize_text_field( wp_unslash( $_GET['app_name'] ) ) : '';
-		if ( $app_name !== 'StoreDash' ) {
-			return;
-		}
-
-		// Register debug hooks only during OAuth flow (not globally)
-		add_action( 'http_api_debug', array( $this, 'log_http_request' ), 10, 5 );
-		add_filter( 'pre_http_request', array( $this, 'log_pre_http_request' ), 10, 3 );
-
-		// phpcs:disable WordPress.Security.NonceVerification.Recommended -- WooCommerce OAuth flow parameters
-		// Sanitize all inputs before logging
-		$request_uri = StoreDash_Helpers::get_server_var( 'REQUEST_URI', 'url' );
-		$user_id     = isset( $_GET['user_id'] ) ? absint( $_GET['user_id'] ) : 0;
-		// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- value is unslashed and sanitized with esc_url_raw(); the intervening urldecode() hides the sanitizer from the sniff.
-		$callback_url = isset( $_GET['callback_url'] ) ? esc_url_raw( urldecode( wp_unslash( $_GET['callback_url'] ) ) ) : '';
-		// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- value is unslashed and sanitized with esc_url_raw(); the intervening urldecode() hides the sanitizer from the sniff.
-		$return_url      = isset( $_GET['return_url'] ) ? esc_url_raw( urldecode( wp_unslash( $_GET['return_url'] ) ) ) : '';
-		$scope           = isset( $_GET['scope'] ) ? sanitize_text_field( wp_unslash( $_GET['scope'] ) ) : '';
-		$server_software = StoreDash_Helpers::get_server_var( 'SERVER_SOFTWARE', 'text' );
-		// phpcs:enable WordPress.Security.NonceVerification.Recommended
-
-		StoreDash_Helpers::debug_log(
-			'WooCommerce Auth Request',
-			array(
-				'request_uri'  => $request_uri,
-				'app_name'     => $app_name,
-				'user_id'      => $user_id ? $user_id : 'not set',
-				'callback_url' => $callback_url ? $callback_url : 'not set',
-				'return_url'   => $return_url ? $return_url : 'not set',
-				'scope'        => $scope ? $scope : 'not set',
-				'server'       => $server_software,
-				'php_version'  => PHP_VERSION,
-			)
-		);
-
-		// Test callback connectivity right now
-		if ( $callback_url ) {
-			StoreDash_Helpers::debug_log( 'Testing callback connectivity to: ' . $callback_url );
-			$test_response = wp_remote_get(
-				$callback_url,
-				array(
-					'timeout' => 10,
-				)
-			);
-
-			if ( is_wp_error( $test_response ) ) {
-				StoreDash_Helpers::debug_log(
-					'CALLBACK TEST FAILED',
-					array(
-						'error' => $test_response->get_error_message(),
-						'code'  => $test_response->get_error_code(),
-					)
-				);
-			} else {
-				StoreDash_Helpers::debug_log( 'Callback reachable: ' . wp_remote_retrieve_response_code( $test_response ) );
-			}
-		}
-	}
-
-	/**
-	 * Validate callback connectivity before WooCommerce attempts to send data
-	 */
-	public function validate_callback_connectivity( $valid ) {
-		// phpcs:disable WordPress.Security.NonceVerification.Recommended -- WooCommerce OAuth flow parameters
-		// Sanitize app_name before checking
-		$app_name = isset( $_GET['app_name'] ) ? sanitize_text_field( wp_unslash( $_GET['app_name'] ) ) : '';
-		if ( $app_name !== 'StoreDash' ) {
-			// phpcs:enable WordPress.Security.NonceVerification.Recommended
-			return $valid;
-		}
-
-		if ( ! isset( $_GET['callback_url'] ) ) {
-			// phpcs:enable WordPress.Security.NonceVerification.Recommended
-			return $valid;
-		}
-
-		// Sanitize callback URL
-		// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- value is unslashed and sanitized with esc_url_raw(); the intervening urldecode() hides the sanitizer from the sniff.
-		$callback_url = esc_url_raw( urldecode( wp_unslash( $_GET['callback_url'] ) ) );
-		// phpcs:enable WordPress.Security.NonceVerification.Recommended
-		StoreDash_Helpers::debug_log( 'Validating callback connectivity to: ' . $callback_url );
-
-		// Quick connectivity test
-		$response = wp_remote_get(
-			$callback_url,
-			array(
-				'timeout' => 10,
-			)
-		);
-
-		if ( is_wp_error( $response ) ) {
-			StoreDash_Helpers::debug_log(
-				'Callback connectivity test FAILED',
-				array(
-					'error' => $response->get_error_message(),
-					'code'  => $response->get_error_code(),
-				)
-			);
-
-			// Don't block the request, but log the issue
-			// We'll provide alternative mechanisms
-			return $valid;
-		}
-
-		StoreDash_Helpers::debug_log( 'Callback connectivity test passed: ' . wp_remote_retrieve_response_code( $response ) );
-		return $valid;
-	}
-
-	/**
-	 * Log HTTP requests BEFORE they're sent
-	 */
-	public function log_pre_http_request( $preempt, $parsed_args, $url ) {
-		// Only log requests to our callback URL
-		if ( strpos( $url, 'app.storedash.io/api/woo-auth' ) === false ) {
-			return $preempt;
-		}
-
-		StoreDash_Helpers::debug_log(
-			'PRE HTTP REQUEST',
-			array(
-				'url'            => $url,
-				'method'         => $parsed_args['method'],
-				'headers'        => $parsed_args['headers'],
-				'body_truncated' => substr( print_r( $parsed_args['body'], true ), 0, 500 ),
-				'timeout'        => $parsed_args['timeout'],
-				'ssl_verify'     => $parsed_args['sslverify'],
-			)
-		);
-
-		// Don't preempt the request, let it continue
-		return $preempt;
-	}
-
-	/**
-	 * Log all HTTP requests to track callback attempts
-	 */
-	public function log_http_request( $response, $context, $class, $parsed_args, $url ) {
-		// Only log requests to our callback URL
-		if ( strpos( $url, 'app.storedash.io/api/woo-auth' ) === false ) {
-			return;
-		}
-
-		StoreDash_Helpers::debug_log(
-			'HTTP REQUEST COMPLETE',
-			array(
-				'url'     => $url,
-				'method'  => $parsed_args['method'],
-				'context' => $context,
-			)
-		);
-
-		if ( is_wp_error( $response ) ) {
-			StoreDash_Helpers::debug_log(
-				'REQUEST FAILED',
-				array(
-					'error' => $response->get_error_message(),
-					'code'  => $response->get_error_code(),
-					'data'  => $response->get_error_data(),
-				)
-			);
-		} else {
-			StoreDash_Helpers::debug_log(
-				'Request successful',
-				array(
-					'status' => wp_remote_retrieve_response_code( $response ),
-					'body'   => wp_remote_retrieve_body( $response ),
-				)
-			);
-		}
 	}
 }
 

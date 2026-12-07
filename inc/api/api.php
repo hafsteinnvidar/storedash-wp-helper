@@ -87,42 +87,18 @@ class StoreDash_API {
 	 */
 	public static function instance() {
 		if ( null === self::$instance ) {
-			self::$instance = new self(
-				true,  // products
-				true,  // orders
-				true,  // emails
-				true,  // carts
-				true,  // media
-				true,  // discounts
-				true   // coupons
-			);
+			self::$instance = new self();
 		}
 		return self::$instance;
 	}
 
 	/**
 	 * Constructor - private to enforce singleton
-	 *
-	 * @param bool $enable_products Whether to enable the products controller
-	 * @param bool $enable_orders Whether to enable the orders controller
-	 * @param bool $enable_emails Whether to enable the emails controller
-	 * @param bool $enable_carts Whether to enable the carts controller
-	 * @param bool $enable_media Whether to enable the media controller
-	 * @param bool $enable_discounts Whether to enable the discounts controller
-	 * @param bool $enable_coupons Whether to enable the coupons controller
 	 */
-	private function __construct(
-		$enable_products = false,
-		$enable_orders = false,
-		$enable_emails = false,
-		$enable_carts = false,
-		$enable_media = false,
-		$enable_discounts = false,
-		$enable_coupons = false
-	) {
-		// Initialize only the controllers that are explicitly enabled
+	private function __construct() {
+		// Initialize every controller whose class is loaded
 		try {
-			if ( $enable_products && class_exists( 'StoreDash\Products\Products_Manager' ) ) {
+			if ( class_exists( 'StoreDash\Products\Products_Manager' ) ) {
 				try {
 					// Initialize the new Products module directly
 					$this->products_controller = new \StoreDash\Products\Products_Manager();
@@ -132,7 +108,7 @@ class StoreDash_API {
 				}
 			}
 
-			if ( $enable_orders && class_exists( 'StoreDash_API_Orders' ) ) {
+			if ( class_exists( 'StoreDash_API_Orders' ) ) {
 				try {
 					$this->orders_controller = new StoreDash_API_Orders();
 				} catch ( Exception $e ) {
@@ -140,7 +116,7 @@ class StoreDash_API {
 				}
 			}
 
-			if ( $enable_coupons && class_exists( 'StoreDash_API_Coupons' ) ) {
+			if ( class_exists( 'StoreDash_API_Coupons' ) ) {
 				try {
 					$this->coupons_controller = new StoreDash_API_Coupons();
 				} catch ( Exception $e ) {
@@ -148,7 +124,7 @@ class StoreDash_API {
 				}
 			}
 
-			if ( $enable_emails && class_exists( 'StoreDash_API_Emails' ) ) {
+			if ( class_exists( 'StoreDash_API_Emails' ) ) {
 				try {
 					$this->emails_controller = new StoreDash_API_Emails();
 				} catch ( Exception $e ) {
@@ -156,7 +132,7 @@ class StoreDash_API {
 				}
 			}
 
-			if ( $enable_carts && class_exists( 'StoreDash\Carts\Carts_Manager' ) ) {
+			if ( class_exists( 'StoreDash\Carts\Carts_Manager' ) ) {
 				try {
 					$this->carts_controller = new \StoreDash\Carts\Carts_Manager();
 					$this->carts_controller->init();
@@ -165,7 +141,7 @@ class StoreDash_API {
 				}
 			}
 
-			if ( $enable_media && class_exists( 'StoreDash_API_Media' ) ) {
+			if ( class_exists( 'StoreDash_API_Media' ) ) {
 				try {
 					$this->media_controller = new StoreDash_API_Media();
 				} catch ( Exception $e ) {
@@ -173,7 +149,7 @@ class StoreDash_API {
 				}
 			}
 
-			if ( $enable_discounts && class_exists( 'StoreDash\Discounts\Discounts_Manager' ) ) {
+			if ( class_exists( 'StoreDash\Discounts\Discounts_Manager' ) ) {
 				try {
 					$this->discounts_controller = new \StoreDash\Discounts\Discounts_Manager();
 					$this->discounts_controller->init();
@@ -249,9 +225,6 @@ class StoreDash_API {
 
 		// Register core endpoints
 		add_action( 'rest_api_init', array( $this, 'register_core_routes' ), 10 );
-
-		// Track user activity
-		add_action( 'init', array( $this, 'track_user_activity' ) );
 	}
 
 	/**
@@ -368,6 +341,10 @@ class StoreDash_API {
 					'args'                => array(
 						'storedash_storefront_url' => array(
 							'type'              => 'string',
+							// esc_url_raw() fatals on an array: plain 400 instead.
+							'validate_callback' => function ( $value ) {
+								return is_scalar( $value );
+							},
 							'sanitize_callback' => 'esc_url_raw',
 						),
 					),
@@ -419,31 +396,6 @@ class StoreDash_API {
 	 */
 	public function verify_plugin( $request ) {
 		return rest_ensure_response( $this->get_webhook_system_info() );
-	}
-
-	/**
-	 * Track user activity for online status.
-	 * Throttled to update at most once per 5 minutes per user via transient.
-	 */
-	public function track_user_activity() {
-		if ( ! is_admin() && ! ( defined( 'REST_REQUEST' ) && REST_REQUEST ) ) {
-			return;
-		}
-
-		if ( ! is_user_logged_in() ) {
-			return;
-		}
-
-		$user_id   = get_current_user_id();
-		$cache_key = 'user_active_' . $user_id;
-
-		// DB-backed transient so the throttle window persists across requests.
-		if ( get_transient( $cache_key ) ) {
-			return;
-		}
-
-		update_user_meta( $user_id, 'last_active', gmdate( 'Y-m-d H:i:s' ) );
-		set_transient( $cache_key, 1, 5 * MINUTE_IN_SECONDS );
 	}
 
 	public function get_status() {

@@ -132,6 +132,10 @@ class Route_Registry {
 						'description'       => 'Customer email.',
 						'type'              => 'string',
 						'required'          => true,
+						// sanitize_email() fatals on an array (email[]=x): plain 400 instead.
+						'validate_callback' => function ( $value ) {
+							return is_scalar( $value );
+						},
 						'sanitize_callback' => 'sanitize_email',
 					),
 				),

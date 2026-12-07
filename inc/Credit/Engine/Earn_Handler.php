@@ -256,17 +256,19 @@ class Earn_Handler {
 	 * Shared by maybe_earn() and the claim estimate. Ignores the customer
 	 * (guest or account) and the enabled-at cut-off; callers gate those.
 	 *
-	 * @param \WC_Order $order    Order.
-	 * @param array     $settings Normalized settings.
+	 * @param \WC_Order $order      Order.
+	 * @param array     $settings   Normalized settings.
+	 * @param int       $as_user_id Score the order as this account's (claim estimate of a
+	 *                              guest order the claim will link to it); 0 = the order's own customer.
 	 * @return array|null { rule: array, amount: float, refunded_before: float } or null when nothing.
 	 */
-	public function calculate( \WC_Order $order, array $settings ) {
+	public function calculate( \WC_Order $order, array $settings, int $as_user_id = 0 ) {
 		$rules = $this->rules->get_enabled();
 		if ( empty( $rules ) ) {
 			return null;
 		}
 
-		$context = $this->build_context( $order );
+		$context = $this->build_context( $order, $as_user_id );
 		$rule    = Rule_Matcher::pick( $rules, $context );
 		if ( ! $rule ) {
 			return null;
@@ -309,10 +311,12 @@ class Earn_Handler {
 	/**
 	 * Build the rule-matcher context + calculator lines for an order.
 	 *
-	 * @param \WC_Order $order Order.
+	 * @param \WC_Order $order      Order.
+	 * @param int       $as_user_id Account to use as the order's customer (roles, first-order
+	 *                              check) instead of its own; 0 = the order's own customer.
 	 * @return array
 	 */
-	protected function build_context( \WC_Order $order ): array {
+	protected function build_context( \WC_Order $order, int $as_user_id = 0 ): array {
 		$settings   = Settings::get();
 		$lines      = array();
 		$categories = array();
@@ -341,9 +345,11 @@ class Earn_Handler {
 		$categories = $this->with_ancestors( array_unique( $categories ), 'product_cat' );
 		$brands     = $this->with_ancestors( array_unique( $brands ), 'product_brand' );
 
+		$customer_id = $as_user_id > 0 ? $as_user_id : (int) $order->get_customer_id();
+
 		$roles = array();
-		if ( $order->get_customer_id() ) {
-			$user = get_user_by( 'id', $order->get_customer_id() );
+		if ( $customer_id ) {
+			$user = get_user_by( 'id', $customer_id );
 			if ( $user ) {
 				$roles = (array) $user->roles;
 			}
@@ -356,7 +362,7 @@ class Earn_Handler {
 			'category_ids'   => $categories,
 			'brand_ids'      => $brands,
 			'now'            => time(),
-			'is_first_order' => static function () use ( $order ) {
+			'is_first_order' => static function () use ( $order, $customer_id ) {
 				// Match on customer id, account email OR the billing email typed now:
 				// the billing email is shopper-editable, so it alone would make any
 				// repeat order by a registered customer look like a first order.
@@ -364,7 +370,7 @@ class Earn_Handler {
 					array_unique(
 						array_filter(
 							array(
-								(int) $order->get_customer_id() > 0 ? (int) $order->get_customer_id() : null,
+								$customer_id > 0 ? $customer_id : null,
 								Customer_Resolver::key_for_order( $order ),
 								Ledger::customer_key( (string) $order->get_billing_email() ),
 							)

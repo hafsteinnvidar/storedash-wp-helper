@@ -121,6 +121,10 @@ class StoreDash_API_Customer_Auth {
 					'email'      => array(
 						'required'          => true,
 						'type'              => 'string',
+						// sanitize_email() fatals on an array (email[]=x): plain 400 instead.
+						'validate_callback' => function ( $value ) {
+							return is_scalar( $value );
+						},
 						'sanitize_callback' => 'sanitize_email',
 					),
 					'password'   => array(

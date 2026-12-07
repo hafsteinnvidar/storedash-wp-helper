@@ -320,7 +320,14 @@ class Enquiry_Settings_Controller {
 			return $base;
 		}
 
-		if ( false !== strpos( $body, 'storedash-enquiry-widget' ) ) {
+		// Only the wrapper's own class pair proves that Enquiry_Renderer's
+		// markup is on the page. The bare `storedash-enquiry-widget` string is
+		// also the handle of the enqueued stylesheet and script (printed as
+		// `id='storedash-enquiry-widget-css'` on every eligible product page,
+		// form or no form) and the class of the Elementor widget, and the
+		// `--tokens` modifier on its own also appears in the stylesheet, which
+		// an optimiser may inline. Neither can stand in for the form.
+		if ( false !== strpos( $body, 'storedash-enquiry-widget storedash-enquiry-widget--tokens' ) ) {
 			$base['status'] = 'verified';
 			// `tab-storedash_enquiry` is the panel id WooCommerce derives from
 			// our tab key, so its presence distinguishes "rendered in the tab"

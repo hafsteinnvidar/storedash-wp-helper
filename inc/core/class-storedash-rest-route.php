@@ -37,9 +37,19 @@ final class StoreDash_REST_Route {
 	 * handlers against the route string as-is, so a caller who obscures the
 	 * namespace with %2F or `..` simply fails to look like ours (fail closed).
 	 *
+	 * wp-admin entry scripts are never REST entry points: admin-ajax.php and
+	 * admin-post.php never call wp(), and rest_api_loaded() returns early when
+	 * WP_ADMIN is defined. Without this, `admin-ajax.php?rest_route=/wc/store/…`
+	 * looked like a Store API request and a customer token logged its user in
+	 * for every `wp_ajax_*` handler (helper audit 2026-12-07 CI-48).
+	 *
 	 * @return string Route with a leading slash, or '' if not a REST request.
 	 */
 	public static function current(): string {
+		if ( defined( 'WP_ADMIN' ) && WP_ADMIN ) {
+			return '';
+		}
+
 		if ( isset( $GLOBALS['wp'] ) && is_object( $GLOBALS['wp'] ) && isset( $GLOBALS['wp']->query_vars['rest_route'] ) ) {
 			$resolved = $GLOBALS['wp']->query_vars['rest_route'];
 			if ( is_string( $resolved ) && '' !== $resolved ) {

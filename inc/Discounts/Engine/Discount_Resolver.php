@@ -39,6 +39,8 @@ use WC_Product;
  */
 class Discount_Resolver {
 
+	use Trait_Sale_Check;
+
 	/**
 	 * Rule types eligible on catalog/display surfaces.
 	 *
@@ -144,7 +146,7 @@ class Discount_Resolver {
 
 		++self::$resolving;
 		try {
-			$ceiling = $this->priority_resolver->get_priority_ceiling( $product );
+			$ceiling = $this->priority_resolver->get_priority_ceiling( $product, $context );
 
 			foreach ( $this->get_candidates( $context ) as $discount ) {
 				if ( $this->priority_resolver->is_suppressed( $discount, $ceiling ) ) {
@@ -382,7 +384,7 @@ class Discount_Resolver {
 			return false;
 		}
 
-		if ( ! empty( $discount->disable_on_sale ) && $this->is_on_merchant_sale( $product ) ) {
+		if ( ! empty( $discount->disable_on_sale ) && $this->is_product_on_merchant_sale( $product ) ) {
 			return false;
 		}
 
@@ -396,20 +398,6 @@ class Discount_Resolver {
 		}
 
 		return true;
-	}
-
-	/**
-	 * Merchant-sale check: a sale price is present on the product itself.
-	 *
-	 * (The old tracking-table exception was dead code — the table never had
-	 * writers — so presence of a sale price IS a merchant sale.)
-	 *
-	 * @param WC_Product $product Product object.
-	 * @return bool
-	 */
-	protected function is_on_merchant_sale( $product ) {
-		$sale = $product->get_sale_price();
-		return '' !== (string) $sale && (float) $sale > 0;
 	}
 
 	/**
@@ -474,9 +462,9 @@ class Discount_Resolver {
 	/**
 	 * Pre-discount cart subtotal, derived from cart contents.
 	 *
-	 * Each paid line counts at the shopper-facing base price (sale price when
-	 * set, else regular price); BOGO free-item lines are outputs of discount
-	 * application and are excluded.
+	 * Each paid line counts at the shopper-facing base price (sale price while
+	 * the sale is live, else regular price); BOGO free-item lines are outputs
+	 * of discount application and are excluded.
 	 *
 	 * @param object $cart Cart object.
 	 * @return float
@@ -494,8 +482,8 @@ class Discount_Resolver {
 				continue;
 			}
 
-			$sale = (string) $line_product->get_sale_price();
-			$base = ( '' !== $sale && (float) $sale > 0 ) ? (float) $sale : (float) $line_product->get_regular_price();
+			$sale = $this->active_sale_price( $line_product );
+			$base = ( $sale > 0 ) ? $sale : (float) $line_product->get_regular_price();
 			if ( $base <= 0 ) {
 				$base = (float) $line_product->get_price();
 			}
@@ -546,7 +534,7 @@ class Discount_Resolver {
 		if ( $regular <= 0 ) {
 			return null;
 		}
-		$sale    = $this->is_on_merchant_sale( $product ) ? (float) $product->get_sale_price() : 0.0;
+		$sale    = $this->active_sale_price( $product );
 		$current = ( $sale > 0 ) ? $sale : $regular; // Price without our discount.
 
 		switch ( $discount->rule_type ) {
@@ -871,7 +859,7 @@ class Discount_Resolver {
 			if ( ! $this->is_eligible( $discount, $line_product, 'cart' ) ) {
 				continue;
 			}
-			$ceiling = $this->priority_resolver->get_priority_ceiling( $line_product );
+			$ceiling = $this->priority_resolver->get_priority_ceiling( $line_product, 'cart' );
 			if ( $this->priority_resolver->is_suppressed( $discount, $ceiling ) ) {
 				continue;
 			}
@@ -880,7 +868,7 @@ class Discount_Resolver {
 			if ( $regular <= 0 ) {
 				continue;
 			}
-			$sale    = $this->is_on_merchant_sale( $line_product ) ? (float) $line_product->get_sale_price() : 0.0;
+			$sale    = $this->active_sale_price( $line_product );
 			$current = ( $sale > 0 ) ? $sale : $regular;
 
 			if ( $this->line_claimed_by_higher_priority( $discount, $line_product, $line_quantity, $ceiling ) ) {

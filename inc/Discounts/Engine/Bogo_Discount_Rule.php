@@ -29,6 +29,8 @@ use StoreDash\Discounts\Sync\Discount_DB_Handler;
  */
 class Bogo_Discount_Rule {
 
+	use Trait_Sale_Check;
+
 	/**
 	 * DB handler instance.
 	 *
@@ -170,8 +172,8 @@ class Bogo_Discount_Rule {
 				// for a partial (<100%) BOGO (e.g. 50% → 50 → 25 → …). Regular/
 				// sale price is never mutated by set_price(), so this is idempotent.
 				$product = $cart_item['data'];
-				$sale    = (string) $product->get_sale_price();
-				$base    = ( '' !== $sale && (float) $sale > 0 ) ? (float) $sale : (float) $product->get_regular_price();
+				$sale    = $this->active_sale_price( $product );
+				$base    = ( $sale > 0 ) ? $sale : (float) $product->get_regular_price();
 				if ( $base <= 0 ) {
 					$base = (float) $product->get_price();
 				}
@@ -291,9 +293,13 @@ class Bogo_Discount_Rule {
 				$discount = $this->discount_cache[ $discount_id ];
 
 				if ( $discount ) {
+					// Same clamps as Discount_Resolver::compute_bogo() — the
+					// authority the orchestrator re-applies on the next
+					// calculate_totals. rule_config is not validated on sync, so
+					// a stored buy_quantity of 0 would divide by zero here.
 					$config  = json_decode( $discount->rule_config, true );
-					$buy_qty = isset( $config['buy_quantity'] ) ? (int) $config['buy_quantity'] : 1;
-					$get_qty = isset( $config['get_quantity'] ) ? (int) $config['get_quantity'] : 1;
+					$buy_qty = isset( $config['buy_quantity'] ) ? max( 1, (int) $config['buy_quantity'] ) : 1;
+					$get_qty = isset( $config['get_quantity'] ) ? max( 1, (int) $config['get_quantity'] ) : 1;
 
 					// Calculate new free quantity
 					$free_quantity = floor( $quantity / $buy_qty ) * $get_qty;

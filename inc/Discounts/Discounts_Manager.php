@@ -131,6 +131,19 @@ class Discounts_Manager {
 		}
 
 		// Register discount hooks - allow for Store API requests (WooCommerce Blocks)
+		//
+		// NOTE: the REST_REQUEST checks here, in maybe_init_discount_hooks() and
+		// in init_discount_hooks() do NOT filter anything in practice. init() runs
+		// on plugins_loaded (priority 20); WordPress defines REST_REQUEST later, in
+		// rest_api_loaded() on parse_request, so the constant is never defined yet
+		// and the hooks below are registered on EVERY non-admin request — wc/v3
+		// and storedash/v1 included. (WooCommerce fires woocommerce_loaded at
+		// plugins_loaded priority -1, so the else branch does not run either.)
+		// What keeps non-Store-API REST output untouched is checked when the hooks
+		// run: Dynamic_Price_Display and Quantity_Discount_Rule test REST_REQUEST
+		// themselves, and WooCommerce loads no cart there (WC()->cart is null).
+		// A new hook added under init_discount_hooks() that must skip wc/v3 needs
+		// its own runtime check — it gets no protection from this block.
 		if ( did_action( 'woocommerce_loaded' ) ) {
 			// Register hooks immediately if WooCommerce is loaded
 			// Allow Store API requests through for Blocks compatibility

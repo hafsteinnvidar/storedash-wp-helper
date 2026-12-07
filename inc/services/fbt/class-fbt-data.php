@@ -136,6 +136,10 @@ class FBT_Data {
 				continue;
 			}
 
+			if ( ! self::can_be_added_as_is( $item_product ) ) {
+				continue;
+			}
+
 			$items[] = array(
 				'product'      => $item_product,
 				'product_id'   => $item_id,
@@ -161,6 +165,35 @@ class FBT_Data {
 		self::$cache[ $product_id ] = $out;
 
 		return $out;
+	}
+
+	/**
+	 * Whether the bundle button can add a companion with no further choice
+	 * from the shopper.
+	 *
+	 * WooCommerce only takes a variable product into the cart as one concrete
+	 * variation with every attribute chosen. A variable product stored
+	 * without a variation, or a stored variation that leaves an attribute on
+	 * "Any" (an empty value), needs an option picker the widget does not
+	 * have: offered as a ticked checkbox it would be counted in the bundle
+	 * total and then refused by the cart. Such entries are left out of the
+	 * widget. `allowed_companion_ids()` still lists them, so a headless
+	 * storefront with its own picker can add the chosen variation at the
+	 * bundle price.
+	 *
+	 * @param \WC_Product $item_product Companion product (the variation when one is stored).
+	 * @return bool
+	 */
+	private static function can_be_added_as_is( $item_product ): bool {
+		if ( $item_product->is_type( array( 'variable', 'variable-subscription' ) ) ) {
+			return false;
+		}
+
+		if ( $item_product instanceof \WC_Product_Variation && in_array( '', (array) $item_product->get_variation_attributes(), true ) ) {
+			return false;
+		}
+
+		return true;
 	}
 
 	/**

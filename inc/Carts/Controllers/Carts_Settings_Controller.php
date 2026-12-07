@@ -14,7 +14,6 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-use StoreDash\Carts\Abstract_Carts_Controller;
 use StoreDash\Carts\Services\Cart_Tracking;
 use WP_REST_Request;
 use WP_REST_Response;
@@ -23,9 +22,12 @@ use WP_Error;
 /**
  * Handles cart settings sync from dashboard.
  *
+ * Access is decided by Route_Registry, which registers both routes with
+ * StoreDash\Core\Base_Permissions::check_permission as permission_callback.
+ *
  * @since 2.0.0
  */
-class Carts_Settings_Controller extends Abstract_Carts_Controller {
+class Carts_Settings_Controller {
 
 	/**
 	 * Update cart settings from dashboard.
