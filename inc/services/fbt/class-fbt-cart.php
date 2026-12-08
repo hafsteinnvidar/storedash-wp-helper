@@ -342,8 +342,7 @@ class FBT_Cart {
 		// rules first; a refused main product fails like any other add
 		// failure below, and nothing is added.
 		if ( ! self::passes_cart_validation( $product_id, 1, $variation_id, $variation ) ) {
-			wc_clear_notices();
-			wp_send_json_error( array( 'message' => __( 'Could not add to cart. Please try again.', 'storedash' ) ), 400 );
+			wp_send_json_error( array( 'message' => self::take_error_notice() ), 400 );
 		}
 
 		// Bundle meta, discount and companion links all stay keyed on the
@@ -353,10 +352,9 @@ class FBT_Cart {
 			: WC()->cart->add_to_cart( $product_id, 1 );
 		if ( ! $main_key ) {
 			// WooCommerce queued the reason (out of stock, purchase limit…) as
-			// a notice; surface a generic message and drop the notices so they
-			// don't leak onto the next page load.
-			wc_clear_notices();
-			wp_send_json_error( array( 'message' => __( 'Could not add to cart. Please try again.', 'storedash' ) ), 400 );
+			// a notice: show it here and drop the notices so they don't leak
+			// onto the next page load.
+			wp_send_json_error( array( 'message' => self::take_error_notice() ), 400 );
 		}
 
 		$companion_keys = array();
@@ -433,6 +431,29 @@ class FBT_Cart {
 	}
 
 	/**
+	 * The reason WooCommerce gave for refusing an add (the first error notice it
+	 * queued — out of stock, purchase limit, a required product option…), as
+	 * plain text. Clears the notices so they don't show again on the next page
+	 * load. Generic message when nothing was queued.
+	 *
+	 * @return string
+	 */
+	private static function take_error_notice(): string {
+		$reason = '';
+		$errors = wc_get_notices( 'error' );
+		foreach ( (array) $errors as $notice ) {
+			$text   = is_array( $notice ) ? (string) ( $notice['notice'] ?? '' ) : (string) $notice;
+			$reason = trim( html_entity_decode( wp_strip_all_tags( $text ), ENT_QUOTES, 'UTF-8' ) );
+			if ( '' !== $reason ) {
+				break;
+			}
+		}
+		wc_clear_notices();
+
+		return '' !== $reason ? $reason : __( 'Could not add to cart. Please try again.', 'storedash' );
+	}
+
+	/**
 	 * Whether the store's add-to-cart validation lets a product into the cart.
 	 *
 	 * WC_Cart::add_to_cart() does not run `woocommerce_add_to_cart_validation`;
@@ -443,8 +464,8 @@ class FBT_Cart {
 	 * with the arguments WooCommerce's handlers pass: three for a plain
 	 * product, five (`$variation_id`, `$variations`) for a variation.
 	 *
-	 * A rule that refuses usually queues a shopper notice; callers clear
-	 * notices, as they do for every other add failure.
+	 * A rule that refuses usually queues a shopper notice: a refused main
+	 * product shows it (take_error_notice()); companions just count as failed.
 	 *
 	 * @param int                  $product_id   Product id (the parent id for a variation).
 	 * @param int                  $quantity     Quantity being added.

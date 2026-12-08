@@ -92,6 +92,20 @@ namespace StoreDash\Services\FBT {
 		$GLOBALS['__fbt_notices'][] = array( $notice_type, $message );
 	}
 
+	// WooCommerce 3.9+ shape: [ [ 'notice' => string, 'data' => array ], … ].
+	function wc_get_notices( $notice_type = '' ) {
+		$out = array();
+		foreach ( (array) ( $GLOBALS['__fbt_notices'] ?? array() ) as $queued ) {
+			if ( '' === $notice_type || $notice_type === $queued[0] ) {
+				$out[] = array(
+					'notice' => $queued[1],
+					'data'   => array(),
+				);
+			}
+		}
+		return $out;
+	}
+
 	// Pass-through unless a test registers `$GLOBALS['__fbt_filters'][ $hook ]`.
 	// Every call is recorded with the exact arguments it was given.
 	function apply_filters( $hook, $value, ...$args ) {

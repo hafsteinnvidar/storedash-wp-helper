@@ -253,7 +253,7 @@ class FBT_Bundle_Cart_ValidationTest extends TestCase {
 
 	// --- A refused product is not added --------------------------------------.
 
-	public function test_refused_main_product_adds_nothing_and_fails_like_any_other_add_failure(): void {
+	public function test_refused_main_product_adds_nothing_and_shows_the_rules_reason(): void {
 		$this->refuse( array( self::SIMPLE_ID ) );
 
 		$response = $this->submit(
@@ -265,10 +265,41 @@ class FBT_Bundle_Cart_ValidationTest extends TestCase {
 
 		$this->assertFalse( $response->ok );
 		$this->assertSame( 400, $response->status );
-		$this->assertSame( array( 'message' => 'Could not add to cart. Please try again.' ), $response->data );
+		$this->assertSame( array( 'message' => 'Not allowed by a store rule.' ), $response->data, 'the shopper sees why, not a generic error' );
 		$this->assertSame( array(), $this->cart->calls, 'Nothing may be added when the main product is refused.' );
 		$this->assertSame( array(), $this->cart->cart_contents );
 		$this->assertSame( array(), $GLOBALS['__fbt_notices'], 'The rule\'s notice must not leak onto the next page load.' );
+	}
+
+	public function test_refused_main_product_reason_is_plain_text(): void {
+		$GLOBALS['__fbt_filters'][ self::HOOK ] = static function () {
+			\StoreDash\Services\FBT\wc_add_notice( '<strong>Gift message</strong> is a required field &amp; must be filled in.', 'error' );
+			return false;
+		};
+
+		$response = $this->submit(
+			array(
+				'product_id' => (string) self::SIMPLE_ID,
+				'items'      => '[]',
+			)
+		);
+
+		$this->assertSame( 'Gift message is a required field & must be filled in.', $response->data['message'] );
+	}
+
+	public function test_refused_main_product_without_a_notice_falls_back_to_the_generic_message(): void {
+		$GLOBALS['__fbt_filters'][ self::HOOK ] = static function () {
+			return false;
+		};
+
+		$response = $this->submit(
+			array(
+				'product_id' => (string) self::SIMPLE_ID,
+				'items'      => '[]',
+			)
+		);
+
+		$this->assertSame( 'Could not add to cart. Please try again.', $response->data['message'] );
 	}
 
 	public function test_refused_variable_main_product_adds_nothing(): void {
