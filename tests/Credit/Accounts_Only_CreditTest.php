@@ -57,6 +57,13 @@ class Accounts_Test_Spend_Eligibility {
 	}
 }
 
+/** Eligibility double: product 8 is a gift card, nothing else excluded or on sale. */
+class Accounts_Test_Gift_Card_Eligibility extends Accounts_Test_Spend_Eligibility {
+	public function is_gift_card( $product ) {
+		return $product && 8 === (int) $product->get_id();
+	}
+}
+
 /**
  * @covers \StoreDash\Credit\Ledger
  * @covers \StoreDash\Credit\Engine\Spend_Handler
@@ -276,6 +283,53 @@ class Accounts_Only_CreditTest extends TestCase {
 
 		$this->assertSame( 300.0, $state['balance'] );
 		$this->assertSame( 300.0, $state['applied'] );
+	}
+
+	/**
+	 * `spend_on_gift_cards` (default on): off → gift card lines are not
+	 * something Rewards credit can pay for.
+	 */
+	public function test_spend_on_gift_cards_setting_decides_whether_credit_pays_for_gift_cards(): void {
+		$this->ledger->add_credit(
+			array(
+				'customer_key' => self::VICTIM,
+				'user_id'      => 9,
+				'idem_key'     => 'grant:gc',
+				'amount'       => 5000,
+				'type'         => Ledger::TYPE_MANUAL,
+			)
+		);
+		$this->act_as( 9 );
+		$cart        = new Accounts_Test_Cart();
+		$cart->items = array(
+			'goods' => array(
+				'data'       => new WC_Product( 7 ),
+				'line_total' => 1000,
+				'line_tax'   => 0,
+			),
+			'card'  => array(
+				'data'       => new WC_Product( 8 ),
+				'line_total' => 2000,
+				'line_tax'   => 0,
+			),
+		);
+		$state = function () use ( $cart ) {
+			return ( new Spend_Handler( $this->ledger, new Accounts_Test_Gift_Card_Eligibility() ) )->cart_state(
+				$cart,
+				array(
+					'apply'  => true,
+					'amount' => null,
+				)
+			);
+		};
+
+		$this->assertTrue( Settings::normalize( array() )['spend_on_gift_cards'], 'allowed unless the store turns it off' );
+		$this->assertSame( 3000.0, $state()['eligible'], 'default: the gift card line counts' );
+
+		$GLOBALS['__seo_options'][ Settings::OPTION ]['spend_on_gift_cards'] = false;
+		$off = $state();
+		$this->assertSame( 1000.0, $off['eligible'], 'off: only the other goods' );
+		$this->assertSame( 1000.0, $off['applied'] );
 	}
 
 	public function test_mf5_guest_shopper_has_no_cart_balance(): void {

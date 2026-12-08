@@ -23,6 +23,9 @@
  *    (Rewards credit, 100% coupon) that is marked Refunded by hand gets no
  *    WooCommerce refund: the status hook takes the face value back,
  *    `refund_purchase:order-{order}:{card_id}`.
+ *    The cards only lose what the customer gets back: with the Rewards credit
+ *    setting `refund_credit_as_credit` off, the credit-paid part of a purchase
+ *    is never returned, so that share of the face value stays on the cards.
  *
  * Marking an order Refunded also returns whatever the cards still hold on it
  * (`refund:order-{order}:{card}:{n}`, n = spend count). That covers manual
@@ -45,6 +48,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 use StoreDash\Credit\Engine\Spend_Handler;
 use StoreDash\Credit\Money;
 use StoreDash\Credit\Payment_Fee_Pass;
+use StoreDash\Credit\Settings as Credit_Settings;
 use StoreDash\GiftCard\Card_Ledger;
 use StoreDash\GiftCard\Gift_Card_Webhook;
 use StoreDash\GiftCard\Product\Recipient_Fields;
@@ -628,7 +632,9 @@ class Refund_Handler {
 					);
 				}
 			}
-			$value = round( $face - $taken, $decimals );
+			// Never more than the share the customer can get back (credit kept
+			// by the store when refund_credit_as_credit is off stays on the card).
+			$value = round( $face * ( 1 - $this->kept_payment_share( $order ) ) - $taken, $decimals );
 			if ( $value <= 0 ) {
 				continue;
 			}
@@ -639,29 +645,78 @@ class Refund_Handler {
 	}
 
 	/**
-	 * The cash-paid part of a purchase line's gross.
+	 * The part of a purchase line's gross a cash refund is measured against.
 	 *
-	 * Rewards credit pays through a negative fee line, so the line keeps its full
-	 * total while WooCommerce only refunds cash. A refund amount is measured
-	 * against the line's share of that cash (0 when the order was paid without
-	 * cash → the refunded quantity counts). No such fee line → the gross itself.
+	 * Rewards credit (and gift cards) pay through negative fee lines, so the line
+	 * keeps its full total while WooCommerce only refunds cash. When those
+	 * payments come back with the cash (gift cards always; Rewards credit with
+	 * `refund_credit_as_credit`), a refund is measured against the line's share
+	 * of the cash, so refunding all the cash takes the whole face value (0 when
+	 * there is no cash → the refunded quantity counts). A payment the customer
+	 * never gets back is left out: the refund then only maps to the share it
+	 * returns. No such fee line → the gross itself.
 	 *
 	 * @param \WC_Order $order      Order.
 	 * @param float     $line_gross Line total incl. tax, after coupons.
 	 * @return float
 	 */
 	protected function line_cash_paid( \WC_Order $order, float $line_gross ): float {
-		$fees = 0.0;
-		foreach ( $order->get_items( 'fee' ) as $fee ) {
-			if ( Payment_Fee_Pass::is_payment_fee_item( $fee ) && (float) $fee->get_total() < 0 ) {
-				$fees += abs( (float) $fee->get_total() );
-			}
-		}
-		if ( $fees <= Money::EPSILON ) {
+		$fees = $this->payment_fees( $order );
+		if ( $fees['returned'] <= Money::EPSILON ) {
 			return $line_gross;
 		}
 		$cash = max( 0.0, (float) $order->get_total() );
-		return $line_gross * $cash / ( $cash + $fees );
+		return $line_gross * $cash / ( $cash + $fees['returned'] );
+	}
+
+	/**
+	 * Share of the order paid in a way the customer never gets back on a
+	 * refund: Rewards credit while `refund_credit_as_credit` is off. 0 otherwise.
+	 *
+	 * @param \WC_Order $order Order.
+	 * @return float 0–1.
+	 */
+	protected function kept_payment_share( \WC_Order $order ): float {
+		$fees = $this->payment_fees( $order );
+		if ( $fees['kept'] <= Money::EPSILON ) {
+			return 0.0;
+		}
+		$paid = max( 0.0, (float) $order->get_total() ) + $fees['returned'] + $fees['kept'];
+		return $paid > Money::EPSILON ? min( 1.0, $fees['kept'] / $paid ) : 0.0;
+	}
+
+	/**
+	 * Order payments made through our negative fee lines, as positive amounts:
+	 * `returned` comes back on a refund (gift cards; Rewards credit when
+	 * `refund_credit_as_credit` is on), `kept` does not.
+	 *
+	 * @param \WC_Order $order Order.
+	 * @return array{returned: float, kept: float}
+	 */
+	protected function payment_fees( \WC_Order $order ): array {
+		$out = array(
+			'returned' => 0.0,
+			'kept'     => 0.0,
+		);
+		foreach ( $order->get_items( 'fee' ) as $fee ) {
+			if ( ! Payment_Fee_Pass::is_payment_fee_item( $fee ) || (float) $fee->get_total() >= 0 ) {
+				continue;
+			}
+			$is_credit       = '1' === (string) $fee->get_meta( '_storedash_credit_fee', true );
+			$bucket          = $is_credit && ! $this->credit_returned_on_refund() ? 'kept' : 'returned';
+			$out[ $bucket ] += abs( (float) $fee->get_total() );
+		}
+		return $out;
+	}
+
+	/**
+	 * Whether a refund gives the Rewards credit it covers back to the customer.
+	 *
+	 * @return bool
+	 */
+	protected function credit_returned_on_refund(): bool {
+		$settings = Credit_Settings::get();
+		return ! empty( $settings['refund_credit_as_credit'] );
 	}
 
 	/**

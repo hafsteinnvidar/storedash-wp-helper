@@ -78,17 +78,28 @@ class Eligibility {
 	 * Whether a product may EARN credit: not excluded and not a gift card.
 	 *
 	 * Gift cards are a liability, not revenue, so buying one never earns credit;
-	 * paying for one WITH credit is allowed (spend uses product_excluded()).
+	 * paying for one WITH credit is the store's choice (`spend_on_gift_cards`,
+	 * checked by Spend_Handler).
 	 *
 	 * @param \WC_Product $product  Product (or variation).
 	 * @param array       $settings Normalized settings.
 	 * @return bool
 	 */
 	public function excluded_from_earn( $product, array $settings ): bool {
-		if ( $product && class_exists( '\StoreDash\GiftCard\Product\Gift_Card_Product' ) && \StoreDash\GiftCard\Product\Gift_Card_Product::is_gift_card( $product ) ) {
+		if ( $this->is_gift_card( $product ) ) {
 			return true;
 		}
 		return $this->product_excluded( $product, $settings );
+	}
+
+	/**
+	 * Whether the product is a Storedash gift card.
+	 *
+	 * @param \WC_Product|null $product Product (or variation).
+	 * @return bool
+	 */
+	public function is_gift_card( $product ): bool {
+		return $product && class_exists( '\StoreDash\GiftCard\Product\Gift_Card_Product' ) && \StoreDash\GiftCard\Product\Gift_Card_Product::is_gift_card( $product );
 	}
 
 	/**

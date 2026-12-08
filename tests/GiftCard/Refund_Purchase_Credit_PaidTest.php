@@ -9,7 +9,9 @@
  * - fully credit-paid (total 0): a 0-amount quantity refund takes the quantity share;
  * - partly credit-paid: a line refunded at its cash part takes the full face;
  * - a 0-total order (credit or 100% coupon) marked Refunded by hand — WooCommerce
- *   creates no refund for it — takes the face value not yet refunded.
+ *   creates no refund for it — takes the face value not yet refunded;
+ * - with `refund_credit_as_credit` OFF the credit-paid part never comes back to
+ *   the customer, so that share of the face value stays on the cards.
  *
  * @package StoreDash\Tests\GiftCard
  */
@@ -38,7 +40,11 @@ class Refund_Purchase_Credit_PaidTest extends TestCase {
 
 	protected function tearDown(): void {
 		$GLOBALS['__test_price_decimals'] = 2;
-		unset( $GLOBALS['__test_wc_order'] );
+		unset( $GLOBALS['__test_wc_order'], $GLOBALS['__seo_options'][ \StoreDash\Credit\Settings::OPTION ] );
+	}
+
+	private function credit_not_returned_on_refund(): void {
+		$GLOBALS['__seo_options'][ \StoreDash\Credit\Settings::OPTION ] = array( 'refund_credit_as_credit' => false );
 	}
 
 	/**
@@ -215,6 +221,64 @@ class Refund_Purchase_Credit_PaidTest extends TestCase {
 
 		$this->assertCount( $rows, $this->ledger->rows );
 		$this->assertSame( 10000.0, $this->balance( $cards[0] ) + $this->balance( $cards[1] ) );
+	}
+
+	// ── refund_credit_as_credit OFF: the credit part is the customer's loss ──
+
+	public function test_credit_not_returned_full_cash_refund_leaves_the_credit_paid_share_on_the_card(): void {
+		$this->credit_not_returned_on_refund();
+		// 10.000 card: 4.000 cash + 6.000 credit. The customer gets 4.000 back.
+		list( $order, $cards ) = $this->purchase( 521, 1, 10000, 6000 );
+
+		$this->wc_full_refund( $order, new WC_Order_Refund( 5211, 4000, array( 70 => $this->line_refund( 4000, 1 ) ) ) );
+
+		$this->assertSame( 6000.0, $this->balance( $cards[0] ), 'took back more than the customer got back' );
+	}
+
+	public function test_credit_not_returned_partial_cash_refund_takes_the_same_amount_of_face(): void {
+		$this->credit_not_returned_on_refund();
+		list( $order, $cards ) = $this->purchase( 522, 1, 10000, 6000 );
+
+		$this->wc_partial_refund( $order, new WC_Order_Refund( 5221, 2000, array( 70 => $this->line_refund( 2000, 0 ) ) ) );
+
+		$this->assertSame( 8000.0, $this->balance( $cards[0] ) );
+	}
+
+	public function test_credit_not_returned_amount_only_full_refund_takes_the_cash_share_only(): void {
+		$this->credit_not_returned_on_refund();
+		// 2 × 10.000: 8.000 cash + 12.000 credit → at most 8.000 of face comes back.
+		list( $order, $cards ) = $this->purchase( 523, 2, 20000, 12000 );
+
+		$this->wc_partial_refund( $order, new WC_Order_Refund( 5231, 2000, array( 70 => $this->line_refund( 2000, 0 ) ) ) );
+		$this->wc_full_refund( $order, new WC_Order_Refund( 5232, 6000, array() ) );
+
+		$this->assertSame( 12000.0, $this->balance( $cards[0] ) + $this->balance( $cards[1] ) );
+		$this->assertStringNotContainsString( 'had already been spent', implode( ' | ', $order->notes ) );
+	}
+
+	public function test_credit_not_returned_fully_credit_paid_purchase_keeps_its_cards(): void {
+		$this->credit_not_returned_on_refund();
+		list( $order, $cards ) = $this->purchase( 524, 2, 20000, 20000 );
+
+		// A 0-amount quantity refund returns nothing to the customer…
+		$this->wc_partial_refund( $order, new WC_Order_Refund( 5241, 0, array( 70 => $this->line_refund( 0, 1 ) ) ) );
+		$this->assertSame( 20000.0, $this->balance( $cards[0] ) + $this->balance( $cards[1] ) );
+
+		// …and neither does marking the order Refunded by hand.
+		$order->status = 'refunded';
+		$this->handler->on_status_refunded( $order );
+		$this->assertSame( 20000.0, $this->balance( $cards[0] ) + $this->balance( $cards[1] ) );
+	}
+
+	public function test_credit_not_returned_changes_nothing_without_credit(): void {
+		$this->credit_not_returned_on_refund();
+		// 100% coupon: nothing paid, nothing kept → manual Refunded still voids the card.
+		list( $order, $cards ) = $this->purchase( 525, 1, 0, 0 );
+
+		$order->status = 'refunded';
+		$this->handler->on_status_refunded( $order );
+
+		$this->assertSame( 0.0, $this->balance( $cards[0] ) );
 	}
 
 	// ── Cash orders: unchanged ────────────────────────────────────────────

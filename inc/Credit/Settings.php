@@ -53,6 +53,7 @@ class Settings {
 			'earn_on_sale_items'       => false,
 			'earn_on_credit_paid_part' => false,
 			'spend_on_sale_items'      => false,
+			'spend_on_gift_cards'      => true,
 			'spend_covers_shipping'    => false,
 			'max_spend_pct'            => null,
 			'min_order_to_spend'       => null,
@@ -81,7 +82,7 @@ class Settings {
 		$defaults = self::defaults();
 		$out      = $defaults;
 
-		foreach ( array( 'enabled', 'earn_on_sale_items', 'earn_on_credit_paid_part', 'spend_on_sale_items', 'spend_covers_shipping', 'refund_credit_as_credit', 'claim_past_orders' ) as $flag ) {
+		foreach ( array( 'enabled', 'earn_on_sale_items', 'earn_on_credit_paid_part', 'spend_on_sale_items', 'spend_on_gift_cards', 'spend_covers_shipping', 'refund_credit_as_credit', 'claim_past_orders' ) as $flag ) {
 			if ( array_key_exists( $flag, $raw ) ) {
 				$out[ $flag ] = self::to_bool( $raw[ $flag ] );
 			}

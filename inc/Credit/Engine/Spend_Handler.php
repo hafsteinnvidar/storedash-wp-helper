@@ -252,6 +252,9 @@ class Spend_Handler {
 			if ( empty( $settings['spend_on_sale_items'] ) && $this->eligibility->is_on_sale( $product ) ) {
 				continue;
 			}
+			if ( empty( $settings['spend_on_gift_cards'] ) && $this->eligibility->is_gift_card( $product ) ) {
+				continue;
+			}
 			$eligible += $line_total;
 		}
 
