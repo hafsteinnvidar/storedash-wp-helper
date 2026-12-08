@@ -112,7 +112,10 @@ class Admin_Endpoint_HealthTest extends Admin_Test_Case {
 	public function test_health_check_is_the_same_with_woocommerce_subscriptions_active(): void {
 		// The list used to carry a /subscriptions row that was only hidden
 		// while WooCommerce Subscriptions was absent.
-		class_alias( 'stdClass', 'WC_Subscriptions' );
+		// An anonymous class, not stdClass: PHP < 8.3 refuses to alias an internal class.
+		if ( ! class_exists( 'WC_Subscriptions', false ) ) {
+			class_alias( get_class( new class() {} ), 'WC_Subscriptions' );
+		}
 		$this->boot_rest_api_like_a_healthy_store();
 
 		$result = $this->run_ajax( $this->admin(), 'ajax_check_endpoints' );

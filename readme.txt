@@ -6,7 +6,7 @@ Tested up to: 7.1
 Requires PHP: 7.4
 WC requires at least: 6.0.0
 WC tested up to: 10.9
-Stable tag: 1.36.0
+Stable tag: 1.37.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -142,6 +142,19 @@ Your use of these services is subject to the Storedash Terms of Service
 (https://storedash.app/privacy).
 
 == Changelog ==
+
+= 1.37.0 =
+* Rewards credit: credit now belongs to the customer's account. Guest orders no longer earn credit.
+* Rewards credit (off by default): customers who create an account can claim credit for their earlier guest orders from an emailed link.
+* Discounts: scheduled and ended sales are now respected in the cart, sale badges show correctly on variable products, and the quantity price table matches what the cart charges.
+* Gift cards: refunding an order paid with Rewards credit or a 100% coupon now takes back the gift cards it bought. Gift cards are now issued once an order is paid, not when it only reaches "Processing" unpaid (for example Cash on Delivery).
+* Frequently bought together: the bundle button now works with variable products and follows your store's add-to-cart rules (required options, purchase limits). Add-ons that need options chosen first are no longer offered in the bundle.
+* Abandoned carts: paid and emptied carts are no longer reported as abandoned, and a recovery link for a cart that was already paid opens the store instead of refilling the cart.
+* Back in stock: variations whose stock is managed on the main product now send restock alerts, and signing up again updates the shopper's marketing choice.
+* SEO: fixes to product page titles and descriptions, product schema for variations, sitemaps and redirects for trashed or restored pages.
+* Webhooks you set up for other services now also fire for changes made in Storedash.
+* Security: stricter checks on API keys and on form and API input.
+* After a plugin update, the database update now runs once instead of on several page loads at the same time.
 
 = 1.36.0 =
 * Rewards credit: a shopper's own credit page no longer falls back to the shop owner's account when the shopper's login has expired.
