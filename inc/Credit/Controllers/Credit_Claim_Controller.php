@@ -1,9 +1,14 @@
 <?php
 /**
- * `GET /credit/claim?uid=&token=` — public claim link (rewards credit for past
- * guest orders). Always answers with a 302 to the account credit page;
- * `?credit_claim=invalid|expired|used` when the link did not work. 429 when
- * the IP is over the rate limit.
+ * `POST /credit/claim` — redeem a "claim past orders" token for the logged-in
+ * customer (headless storefronts; classic stores use Claim_Form).
+ *
+ * The account is the authenticated user (customer token via
+ * StoreDash_Customer_Auth_Bridge, or a WP login), never a request param, so the
+ * emailed token only works for the account it was issued to.
+ *
+ * 200 `{ status: "ok", orders, earned, amount }`; 400 `storedash_credit_claim_invalid|expired|used`
+ * (data.status = the same word); 429 when the IP is over the rate limit.
  *
  * @package StoreDash\Credit\Controllers
  * @since   1.37.0
@@ -21,7 +26,7 @@ use WP_REST_Request;
 use WP_REST_Response;
 
 /**
- * Claim link controller.
+ * Claim controller.
  *
  * @since 1.37.0
  */
@@ -44,24 +49,84 @@ class Credit_Claim_Controller {
 	}
 
 	/**
-	 * Handle the link.
+	 * Redeem the token for the current user.
 	 *
 	 * @param WP_REST_Request $request Request.
 	 * @return WP_REST_Response|WP_Error
 	 */
 	public function claim( WP_REST_Request $request ) {
-		$url = $this->service->handle_link(
-			(int) $request->get_param( 'uid' ),
+		// Customer identity only (token or WP login), as /credit/me: a
+		// consumer-key identity is the key owner, never the shopper (audit
+		// 2026-11-30 MF-6).
+		if ( $this->authenticated_by_consumer_key() ) {
+			return new WP_Error( 'storedash_credit_unauthorized', __( 'Authentication required', 'storedash' ), array( 'status' => 401 ) );
+		}
+
+		$result = $this->service->redeem(
+			(int) $this->current_user_id(),
 			strtolower( trim( (string) $request->get_param( 'token' ) ) ),
 			(string) \StoreDash_Helpers::get_client_ip()
 		);
-		if ( null === $url ) {
+		if ( null === $result ) {
 			return new WP_Error( 'storedash_rate_limited', __( 'Too many attempts. Please try again shortly.', 'storedash' ), array( 'status' => 429 ) );
 		}
 
-		$response = new WP_REST_Response( null, 302 );
-		$response->header( 'Location', $url );
+		if ( Claim_Service::RESULT_OK !== $result['status'] ) {
+			return new WP_Error(
+				'storedash_credit_claim_' . $result['status'],
+				self::failure_message( $result['status'] ),
+				array(
+					'status'       => 400,
+					'claim_status' => $result['status'],
+				)
+			);
+		}
+
+		$response = new WP_REST_Response(
+			array(
+				'status' => Claim_Service::RESULT_OK,
+				'orders' => (int) $result['orders'],
+				'earned' => (int) $result['earned'],
+				'amount' => (float) $result['amount'],
+			),
+			200
+		);
 		$response->header( 'Cache-Control', 'no-store' );
 		return $response;
+	}
+
+	/**
+	 * Shopper-facing reason a claim did not run.
+	 *
+	 * @param string $status invalid|expired|used.
+	 * @return string
+	 */
+	public static function failure_message( string $status ): string {
+		switch ( $status ) {
+			case Claim_Service::RESULT_EXPIRED:
+				return __( 'This claim link has expired.', 'storedash' );
+			case Claim_Service::RESULT_USED:
+				return __( 'This claim link has already been used.', 'storedash' );
+			default:
+				return __( 'This claim link is not valid for the account you are logged in to.', 'storedash' );
+		}
+	}
+
+	/**
+	 * Authenticated user id (seam for tests).
+	 *
+	 * @return int
+	 */
+	protected function current_user_id(): int {
+		return (int) get_current_user_id();
+	}
+
+	/**
+	 * Whether StoreDash_Auth_Handler (consumer key) set the current user (seam for tests).
+	 *
+	 * @return bool
+	 */
+	protected function authenticated_by_consumer_key(): bool {
+		return class_exists( '\StoreDash_Auth_Handler' ) && \StoreDash_Auth_Handler::authenticated_here();
 	}
 }

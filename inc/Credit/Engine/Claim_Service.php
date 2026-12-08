@@ -7,11 +7,20 @@
  * `claim_past_orders`, a new customer account (`woocommerce_created_customer`:
  * checkout signup, My Account signup, headless customer-auth/register) whose
  * email matches recent eligible guest orders gets a one-time claim link,
- * emailed by Storedash (`credit.claim_requested` webhook). Opening the link
- * (`GET storedash/v1/credit/claim?uid=&token=`) links those orders to the
- * account and earns each one (`earn:{order_id}`; expiry counts from the claim).
+ * emailed by Storedash (`credit.claim_requested` webhook). The link opens the
+ * account's credit page (`?credit_claim_token=`); nothing happens on opening
+ * it. The claim runs on a POST made while logged in as that same account
+ * (`POST storedash/v1/credit/claim` for headless storefronts, the My Account
+ * form for classic stores — Claim_Form): it links the orders to the account
+ * and earns each one (`earn:{order_id}`; expiry counts from the claim).
  * On WooCommerce 11+ a verified email (`woocommerce_customer_email_verified`,
  * incl. via password reset) runs the same claim without a link.
+ *
+ * The token proves the email, the login proves the account: both are needed,
+ * because account registration does not verify the email. With the token
+ * alone, someone who registered an account with another person's email would
+ * receive that person's guest orders (addresses, phone) and credit the moment
+ * the person — or their mail scanner — opened the link (audit 2026-12-07 MF-3).
  *
  * Nothing links guest orders before the email is proven: customer-auth/register
  * deliberately does not (security audit 2026-10-13 #12), and an unverified
@@ -79,7 +88,12 @@ class Claim_Service {
 	const STOREFRONT_CREDIT_PATH = '/minar-sidur/inneign';
 
 	/**
-	 * Redirect results (`?credit_claim=`).
+	 * Query arg carrying the raw token in the emailed link.
+	 */
+	const LINK_PARAM = 'credit_claim_token';
+
+	/**
+	 * Claim results (REST error codes, `?credit_claim=` on classic stores).
 	 */
 	const RESULT_OK      = 'ok';
 	const RESULT_INVALID = 'invalid';
@@ -202,7 +216,7 @@ class Claim_Service {
 			'user_id'          => $user_id,
 			'email'            => $email,
 			'first_name'       => $this->first_name( $user, $estimate['orders'] ),
-			'claim_url'        => $this->claim_url( $user_id, $token['raw'] ),
+			'claim_url'        => $this->claim_url( $token['raw'] ),
 			'expires_at'       => gmdate( 'Y-m-d\TH:i:s\Z', $token['expires'] ),
 			'order_count'      => $estimate['order_count'],
 			'estimated_amount' => Money::to_decimal_string( $estimate['amount'], wc_get_price_decimals() ),
@@ -345,36 +359,45 @@ class Claim_Service {
 	}
 
 	/**
-	 * Handle a claim link: verify, mark used, claim. Returns where to send the
-	 * shopper, or null when the IP is over the rate limit.
+	 * Redeem a claim token for the logged-in account: verify, mark used, claim.
 	 *
-	 * @param int    $user_id User id from the link.
+	 * `$user_id` must be the account the request is authenticated as — never a
+	 * value from the request. The token was issued to one account, so a shopper
+	 * logged in as any other account gets `invalid`.
+	 *
+	 * @param int    $user_id Logged-in user id (0 = logged out → invalid).
 	 * @param string $raw     Raw token from the link.
 	 * @param string $ip      Client IP ('' = unknown, not limited).
-	 * @return string|null Redirect URL.
+	 * @return array|null { status: ok|invalid|expired|used, orders, earned, amount },
+	 *                    or null when the IP is over the rate limit.
 	 */
-	public function handle_link( int $user_id, string $raw, string $ip ) {
+	public function redeem( int $user_id, string $raw, string $ip ) {
 		if ( '' !== $ip && ! $this->rate_limit_ok( $ip ) ) {
 			return null;
 		}
 
-		$status = $this->claim_enabled() ? $this->verify( $user_id, $raw ) : self::RESULT_INVALID;
-		if ( self::RESULT_OK !== $status ) {
-			return $this->account_url( $status );
+		$out = array(
+			'status' => $this->claim_enabled() ? $this->verify( $user_id, $raw ) : self::RESULT_INVALID,
+			'orders' => 0,
+			'earned' => 0,
+			'amount' => 0.0,
+		);
+		if ( self::RESULT_OK !== $out['status'] ) {
+			return $out;
 		}
 
-		// Mark used before the work, so a second click (or a mail scanner racing
-		// the shopper) cannot run it twice; the claim itself is idempotent anyway.
+		// Mark used before the work, so a double submit cannot run it twice; the
+		// claim itself is idempotent anyway.
 		$token         = $this->read_token( $user_id );
 		$token['used'] = $this->now();
 		$this->write_token( $user_id, $token );
 
 		try {
-			$this->claim( $user_id );
+			$out = array_merge( $out, $this->claim( $user_id ) );
 		} catch ( \Throwable $e ) {
 			\StoreDash_Helpers::log_message( 'Rewards credit claim failed: ' . $e->getMessage(), 'error', array( 'user_id' => $user_id ) );
 		}
-		return $this->account_url( null );
+		return $out;
 	}
 
 	// ── Token ─────────────────────────────────────────────────────────────
@@ -439,26 +462,21 @@ class Claim_Service {
 	// ── URLs ──────────────────────────────────────────────────────────────
 
 	/**
-	 * The claim link.
+	 * The emailed claim link: the account's credit page with the token. Opening
+	 * it claims nothing; the page asks the logged-in shopper to confirm.
 	 *
-	 * @param int    $user_id User id.
-	 * @param string $raw     Raw token.
+	 * @param string $raw Raw token.
 	 * @return string
 	 */
-	public function claim_url( int $user_id, string $raw ): string {
-		return self::with_query(
-			$this->claim_base_url(),
-			array(
-				'uid'   => $user_id,
-				'token' => $raw,
-			)
-		);
+	public function claim_url( string $raw ): string {
+		return self::with_query( $this->account_url( null ), array( self::LINK_PARAM => $raw ) );
 	}
 
 	/**
-	 * The account credit page, with `?credit_claim={status}` on failure.
+	 * The account credit page: the storefront's when the store is headless,
+	 * WooCommerce My Account otherwise. `?credit_claim={status}` when given.
 	 *
-	 * @param string|null $status invalid|expired|used, or null on success.
+	 * @param string|null $status ok|invalid|expired|used, or null for none.
 	 * @return string
 	 */
 	public function account_url( $status ): string {
@@ -485,7 +503,7 @@ class Claim_Service {
 	 *
 	 * @return bool
 	 */
-	protected function claim_enabled(): bool {
+	public function claim_enabled(): bool {
 		$settings = Settings::get();
 		return ! empty( $settings['enabled'] ) && ! empty( $settings['claim_past_orders'] );
 	}
@@ -613,15 +631,6 @@ class Claim_Service {
 	 */
 	protected function user_meta( int $user_id, string $key ) {
 		return get_user_meta( $user_id, $key, true );
-	}
-
-	/**
-	 * Base REST URL of the claim route.
-	 *
-	 * @return string
-	 */
-	protected function claim_base_url(): string {
-		return rest_url( 'storedash/v1/credit/claim' );
 	}
 
 	/**

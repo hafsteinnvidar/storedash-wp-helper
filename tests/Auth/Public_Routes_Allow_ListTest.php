@@ -21,7 +21,6 @@ class Public_Routes_Allow_ListTest extends TestCase {
 	 * @var array<string,int>
 	 */
 	const ALLOWED = array(
-		'inc/Credit/Route_Registry.php'         => 1, // /credit/claim — single-use emailed token + rate limit.
 		'inc/Seo/Route_Registry.php'            => 1, // /seo/catalog.txt — static token, public storefront data.
 		'inc/api/api.php'                       => 1, // /ping — booleans only.
 		'inc/services/cart/Cart_Recovery.php'   => 1, // /recover-cart — cart token + rate limit.

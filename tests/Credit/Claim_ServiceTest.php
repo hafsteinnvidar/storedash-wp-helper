@@ -3,8 +3,9 @@
  * "Claim past orders" (plan rewards-credit-accounts-only-claim-2026-12-02):
  * settings, eligibility + estimate (no writes), token (hash only, 7 days,
  * single use, bound to the email), the `credit.claim_requested` contract body,
- * the claim link (link orders + earn each once + 302s) and the WooCommerce 11
- * verified-email path.
+ * redeeming the token for the logged-in account only (link orders + earn each
+ * once; another account's token is refused), the POST controller and the
+ * WooCommerce 11 verified-email path.
  *
  * Real Claim_Service / Earn_Handler / Ledger logic; WordPress access goes
  * through the service's seams (double below). No network: the webhook seam
@@ -86,9 +87,6 @@ class Claim_Test_Service extends Claim_Service {
 	protected function user_meta( int $user_id, string $key ) {
 		return $this->user_meta_values[ $user_id ][ $key ] ?? '';
 	}
-	protected function claim_base_url(): string {
-		return 'https://shop.example/wp-json/storedash/v1/credit/claim';
-	}
 	protected function my_account_url(): string {
 		return 'https://shop.example/my-account/';
 	}
@@ -105,6 +103,18 @@ class Claim_Test_Service extends Claim_Service {
 	protected function rate_limit_ok( string $ip ): bool {
 		$this->hits[ $ip ] = ( $this->hits[ $ip ] ?? 0 ) + 1;
 		return $this->hits[ $ip ] <= self::RATE_MAX;
+	}
+}
+
+/** Controller with the auth seams pinned. */
+class Claim_Test_Controller extends Credit_Claim_Controller {
+	public $user_id      = 0;
+	public $consumer_key = false;
+	protected function current_user_id(): int {
+		return $this->user_id;
+	}
+	protected function authenticated_by_consumer_key(): bool {
+		return $this->consumer_key;
 	}
 }
 
@@ -319,7 +329,7 @@ class Claim_ServiceTest extends TestCase {
 				'user_id'          => self::UID,
 				'email'            => 'anna@example.com',
 				'first_name'       => 'Anna',
-				'claim_url'        => 'https://shop.example/wp-json/storedash/v1/credit/claim?uid=42&token=' . $raw,
+				'claim_url'        => 'https://shop.example/my-account/?credit_claim_token=' . $raw,
 				'expires_at'       => '2026-12-09T15:00:00Z',
 				'order_count'      => 2,
 				'estimated_amount' => '300.00',
@@ -344,7 +354,7 @@ class Claim_ServiceTest extends TestCase {
 				'user_id'          => '42',
 				'email'            => 'a@b.is',
 				'first_name'       => 'Anna',
-				'claim_url'        => 'https://x/wp-json/storedash/v1/credit/claim?uid=42&token=t',
+				'claim_url'        => 'https://x/my-account/?credit_claim_token=t',
 				'expires_at'       => '2026-12-09T15:00:00Z',
 				'order_count'      => '3',
 				'estimated_amount' => '1250.00',
@@ -357,7 +367,7 @@ class Claim_ServiceTest extends TestCase {
 		);
 
 		$this->assertSame(
-			'{"action":"credit.claim_requested","store_id":"123","store_url":"https:\/\/x","timestamp":"2026-12-02 15:00:00","claim":{"user_id":42,"email":"a@b.is","first_name":"Anna","claim_url":"https:\/\/x\/wp-json\/storedash\/v1\/credit\/claim?uid=42&token=t","expires_at":"2026-12-09T15:00:00Z","order_count":3,"estimated_amount":"1250.00","currency":"ISK","token_id":"abcdef012345"}}',
+			'{"action":"credit.claim_requested","store_id":"123","store_url":"https:\/\/x","timestamp":"2026-12-02 15:00:00","claim":{"user_id":42,"email":"a@b.is","first_name":"Anna","claim_url":"https:\/\/x\/my-account\/?credit_claim_token=t","expires_at":"2026-12-09T15:00:00Z","order_count":3,"estimated_amount":"1250.00","currency":"ISK","token_id":"abcdef012345"}}',
 			json_encode( $payload )
 		);
 		$this->assertArrayNotHasKey( 'row', $payload );
@@ -432,18 +442,33 @@ class Claim_ServiceTest extends TestCase {
 		$this->assertSame( 'used', $this->service->verify( self::UID, $raw ) );
 	}
 
-	// ----- Link -----------------------------------------------------------
+	// ----- Link + redeem --------------------------------------------------
 
-	public function test_link_claims_orders_earns_each_once_and_redirects_to_the_storefront(): void {
+	public function test_link_opens_the_account_credit_page_and_carries_no_account_id(): void {
+		$raw = str_repeat( 'ab', 32 );
+		$this->assertSame( 'https://shop.example/my-account/?credit_claim_token=' . $raw, $this->service->claim_url( $raw ) );
+
+		$GLOBALS['__seo_options']['storedash_storefront_url'] = 'https://store.example/';
+		$this->assertSame( 'https://store.example/minar-sidur/inneign?credit_claim_token=' . $raw, $this->service->claim_url( $raw ), 'headless: the storefront credit page' );
+	}
+
+	public function test_redeem_claims_orders_for_the_logged_in_account_and_earns_each_once(): void {
 		$GLOBALS['__seo_options'][ Settings::OPTION ]['expiry_days'] = 30;
-		$GLOBALS['__seo_options']['storedash_storefront_url']        = 'https://store.example/';
 		$this->seed_orders();
 		$raw = str_repeat( 'ab', 32 );
 		$this->service->issue_token( self::UID, self::EMAIL );
 
-		$url = $this->service->handle_link( self::UID, $raw, '1.2.3.4' );
+		$result = $this->service->redeem( self::UID, $raw, '1.2.3.4' );
 
-		$this->assertSame( 'https://store.example/minar-sidur/inneign', $url );
+		$this->assertSame(
+			array(
+				'status' => 'ok',
+				'orders' => 2,
+				'earned' => 2,
+				'amount' => 300.0,
+			),
+			$result
+		);
 		$this->assertSame( self::UID, $this->service->orders[0]->customer_id );
 		$this->assertSame( self::UID, $this->service->orders[1]->customer_id );
 		$this->assertSame( 0, $this->service->orders[3]->customer_id, 'other email untouched' );
@@ -465,32 +490,54 @@ class Claim_ServiceTest extends TestCase {
 			'credit.claimed, never credit.earned: no per-order "you earned" email'
 		);
 
-		$again = $this->service->handle_link( self::UID, $raw, '1.2.3.4' );
-		$this->assertSame( 'https://store.example/minar-sidur/inneign?credit_claim=used', $again );
+		$again = $this->service->redeem( self::UID, $raw, '1.2.3.4' );
+		$this->assertSame( 'used', $again['status'] );
 		$this->assertCount( 2, $this->ledger->rows, 'earned once' );
-		$this->assertCount( 2, $this->earn->events, 'no webhook on the second click' );
+		$this->assertCount( 2, $this->earn->events, 'no webhook on the second submit' );
 	}
 
-	public function test_link_failures_redirect_to_my_account_with_the_reason(): void {
+	/**
+	 * MF-3: the person who opens the emailed link may not own the account the
+	 * token was issued to (registration does not verify the email). Logged in as
+	 * any other account — or logged out — the token does nothing.
+	 */
+	public function test_redeem_refuses_any_account_but_the_one_the_token_was_issued_to(): void {
+		$this->seed_orders();
 		$raw = str_repeat( 'ab', 32 );
-		$this->assertSame( 'https://shop.example/my-account/?credit_claim=invalid', $this->service->handle_link( self::UID, $raw, '' ) );
+		$this->service->issue_token( self::UID, self::EMAIL );
+		$this->service->users[43] = (object) array(
+			'ID'         => 43,
+			'user_email' => 'mallory@example.com',
+		);
+
+		$this->assertSame( 'invalid', $this->service->redeem( 43, $raw, '' )['status'], 'logged in as another account' );
+		$this->assertSame( 'invalid', $this->service->redeem( 0, $raw, '' )['status'], 'logged out' );
+
+		$this->assertSame( 0, $this->service->orders[0]->customer_id, 'no order linked' );
+		$this->assertSame( array(), $this->ledger->rows, 'nothing earned' );
+		$this->assertSame( 0, $this->service->tokens[ self::UID ]['used'], 'the real owner can still use it' );
+	}
+
+	public function test_redeem_failures_leave_the_token_unused(): void {
+		$raw = str_repeat( 'ab', 32 );
+		$this->assertSame( 'invalid', $this->service->redeem( self::UID, $raw, '' )['status'], 'no token issued' );
 
 		$this->service->issue_token( self::UID, self::EMAIL );
 		$this->service->clock += Claim_Service::TOKEN_TTL + 1;
-		$this->assertSame( 'https://shop.example/my-account/?credit_claim=expired', $this->service->handle_link( self::UID, $raw, '' ) );
+		$this->assertSame( 'expired', $this->service->redeem( self::UID, $raw, '' )['status'] );
 		$this->service->clock -= Claim_Service::TOKEN_TTL + 1;
 
 		$GLOBALS['__seo_options'][ Settings::OPTION ]['claim_past_orders'] = false;
-		$this->assertSame( 'https://shop.example/my-account/?credit_claim=invalid', $this->service->handle_link( self::UID, $raw, '' ), 'setting switched off' );
-		$this->assertSame( 0, $this->service->tokens[ self::UID ]['used'], 'a refused link stays unused' );
+		$this->assertSame( 'invalid', $this->service->redeem( self::UID, $raw, '' )['status'], 'setting switched off' );
+		$this->assertSame( 0, $this->service->tokens[ self::UID ]['used'], 'a refused claim stays unused' );
 	}
 
-	public function test_link_is_rate_limited_per_ip(): void {
+	public function test_redeem_is_rate_limited_per_ip(): void {
 		for ( $i = 0; $i < Claim_Service::RATE_MAX; $i++ ) {
-			$this->assertNotNull( $this->service->handle_link( self::UID, 'x', '9.9.9.9' ) );
+			$this->assertNotNull( $this->service->redeem( self::UID, 'x', '9.9.9.9' ) );
 		}
-		$this->assertNull( $this->service->handle_link( self::UID, 'x', '9.9.9.9' ) );
-		$this->assertNotNull( $this->service->handle_link( self::UID, 'x', '8.8.8.8' ), 'other IP unaffected' );
+		$this->assertNull( $this->service->redeem( self::UID, 'x', '9.9.9.9' ) );
+		$this->assertNotNull( $this->service->redeem( self::UID, 'x', '8.8.8.8' ), 'other IP unaffected' );
 	}
 
 	public function test_claim_is_idempotent(): void {
@@ -549,25 +596,60 @@ class Claim_ServiceTest extends TestCase {
 
 	// ----- Controller -----------------------------------------------------
 
-	public function test_controller_answers_302_with_location(): void {
-		$response = ( new Credit_Claim_Controller( $this->service ) )->claim(
-			new Claim_Test_Request(
-				array(
-					'uid'   => self::UID,
-					'token' => 'nope',
-				)
-			)
-		);
+	private function controller( int $user_id, bool $consumer_key = false ): Claim_Test_Controller {
+		$controller               = new Claim_Test_Controller( $this->service );
+		$controller->user_id      = $user_id;
+		$controller->consumer_key = $consumer_key;
+		return $controller;
+	}
+
+	public function test_controller_claims_for_the_logged_in_account(): void {
+		$this->seed_orders();
+		$raw = str_repeat( 'ab', 32 );
+		$this->service->issue_token( self::UID, self::EMAIL );
+
+		$response = $this->controller( self::UID )->claim( new Claim_Test_Request( array( 'token' => strtoupper( $raw ) ) ) );
 
 		$this->assertInstanceOf( WP_REST_Response::class, $response );
-		$this->assertSame( 302, $response->get_status() );
-		$this->assertSame( 'https://shop.example/my-account/?credit_claim=invalid', $response->get_headers()['Location'] );
+		$this->assertSame( 200, $response->get_status() );
+		$this->assertSame(
+			array(
+				'status' => 'ok',
+				'orders' => 2,
+				'earned' => 2,
+				'amount' => 300.0,
+			),
+			$response->get_data()
+		);
+	}
+
+	public function test_controller_answers_400_with_the_reason(): void {
+		$raw = str_repeat( 'ab', 32 );
+		$this->service->issue_token( self::UID, self::EMAIL );
+
+		$response = $this->controller( 43 )->claim( new Claim_Test_Request( array( 'token' => $raw ) ) );
+
+		$this->assertInstanceOf( WP_Error::class, $response );
+		$this->assertSame( 'storedash_credit_claim_invalid', $response->get_error_code() );
+		$this->assertSame( 400, $response->data['status'] );
+		$this->assertSame( 'invalid', $response->data['claim_status'] );
+	}
+
+	public function test_controller_refuses_a_consumer_key_identity(): void {
+		$this->seed_orders();
+		$this->service->issue_token( self::UID, self::EMAIL );
+
+		$response = $this->controller( self::UID, true )->claim( new Claim_Test_Request( array( 'token' => str_repeat( 'ab', 32 ) ) ) );
+
+		$this->assertInstanceOf( WP_Error::class, $response );
+		$this->assertSame( 401, $response->data['status'] );
+		$this->assertSame( 0, $this->service->orders[0]->customer_id );
 	}
 
 	public function test_controller_answers_429_when_rate_limited(): void {
 		$this->service->hits['127.0.0.1'] = Claim_Service::RATE_MAX;
 
-		$response = ( new Credit_Claim_Controller( $this->service ) )->claim( new Claim_Test_Request( array( 'uid' => 1 ) ) );
+		$response = $this->controller( self::UID )->claim( new Claim_Test_Request( array( 'token' => 'x' ) ) );
 
 		$this->assertInstanceOf( WP_Error::class, $response );
 		$this->assertSame( 429, $response->data['status'] );

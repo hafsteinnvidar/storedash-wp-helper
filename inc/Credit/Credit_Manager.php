@@ -18,6 +18,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 use StoreDash\Credit\Blocks\Store_API_Integration;
 use StoreDash\Credit\Checkout\Account_Prompt;
+use StoreDash\Credit\Checkout\Claim_Form;
 use StoreDash\Credit\Checkout\Blocks_Checkout_Field;
 use StoreDash\Credit\Checkout\Classic_Checkout;
 use StoreDash\Credit\Engine\Claim_Service;
@@ -64,7 +65,7 @@ class Credit_Manager {
 	protected $earn;
 
 	/**
-	 * Claim-past-orders service (hooks + the public claim route).
+	 * Claim-past-orders service (hooks, the claim route, the My Account form).
 	 *
 	 * @var Claim_Service
 	 */
@@ -107,6 +108,7 @@ class Credit_Manager {
 		( new Classic_Checkout( $this->spend ) )->register_hooks();
 		( new Blocks_Checkout_Field( $this->spend, $this->ledger ) )->register_hooks();
 		( new Account_Prompt() )->register_hooks();
+		( new Claim_Form( $this->claim ) )->register_hooks();
 
 		// Store API extension. WooCommerce fires woocommerce_blocks_loaded during
 		// its own plugins_loaded callback, i.e. before this plugin's (priority 20).

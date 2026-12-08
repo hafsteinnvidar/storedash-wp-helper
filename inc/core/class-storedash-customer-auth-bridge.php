@@ -15,7 +15,8 @@
  *
  * Scope guarantees:
  * - Only fires on /wc/store/v1/ REST routes and the customer-facing
- *   storedash/v1/credit/me route (rewards credit balance for the token's user).
+ *   storedash/v1/credit/me (rewards credit balance for the token's user) and
+ *   storedash/v1/credit/claim (redeem a claim link for the token's user) routes.
  * - Only resolves users whose every role is in the customer allowlist.
  * - Never elevates an already-authenticated request.
  *
@@ -50,11 +51,12 @@ class StoreDash_Customer_Auth_Bridge {
 	private static $resolved = null;
 
 	/**
-	 * The only Storedash route a customer token may reach: its own rewards
-	 * credit balance. Everything else a token can touch is the WooCommerce
-	 * Store API (`/wc/store/`).
+	 * The only Storedash routes a customer token may reach: its own rewards
+	 * credit balance, and redeeming its own claim link. Everything else a token
+	 * can touch is the WooCommerce Store API (`/wc/store/`).
 	 */
-	const CREDIT_ME_ROUTE = '/storedash/v1/credit/me';
+	const CREDIT_ME_ROUTE    = '/storedash/v1/credit/me';
+	const CREDIT_CLAIM_ROUTE = '/storedash/v1/credit/claim';
 
 	/**
 	 * Get singleton instance.
@@ -117,6 +119,10 @@ class StoreDash_Customer_Auth_Bridge {
 	 */
 	private static function route_allowed( string $route ): bool {
 		if ( StoreDash_REST_Route::in_namespaces( $route, array( 'wc/store' ) ) ) {
+			return true;
+		}
+
+		if ( self::CREDIT_CLAIM_ROUTE === $route ) {
 			return true;
 		}
 
@@ -227,10 +233,11 @@ class StoreDash_Customer_Auth_Bridge {
 			return false;
 		}
 
-		// The credit route's permission_callback is is_user_logged_in(). A
+		// The credit routes' permission_callback is is_user_logged_in(). A
 		// consumer key sent alongside a failed token can still set the user
 		// (the key owner) when WP_REST_Server re-resolves it, so
-		// Credit_Balance_Controller::me() refuses any identity that
+		// Credit_Balance_Controller::me() and Credit_Claim_Controller::claim()
+		// refuse any identity that
 		// StoreDash_Auth_Handler::authenticated_here() set (audit 2026-11-30 MF-6).
 		return self::route_allowed( $route );
 	}

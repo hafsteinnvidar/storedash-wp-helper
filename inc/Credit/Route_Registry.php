@@ -6,7 +6,8 @@
  * `manage_woocommerce` (consumer-key auth via StoreDash_Auth_Handler).
  * `/credit/me` is authenticated by the X-StoreDash-Customer token through
  * StoreDash_Customer_Auth_Bridge and only requires a logged-in user.
- * `/credit/claim` is public: the emailed one-time token is the credential
+ * `/credit/claim` (POST) needs the same logged-in customer AND the emailed
+ * one-time token: the token proves the email, the login proves the account
  * (rate limited per IP).
  *
  * @package StoreDash\Credit
@@ -222,25 +223,27 @@ class Route_Registry {
 			)
 		);
 
-		// Public claim link (emailed by Storedash). The token is the credential.
+		// Claim past orders: the emailed token, redeemed by the logged-in account
+		// it was issued to (customer token or WP login). POST only — opening a
+		// link must never act (mail scanners prefetch links).
 		register_rest_route(
 			$namespace,
 			'/credit/claim',
 			array(
-				'methods'             => WP_REST_Server::READABLE,
+				'methods'             => WP_REST_Server::CREATABLE,
 				'callback'            => function ( $request ) {
 					return $this->get_controller( 'claim' )->claim( $request );
 				},
-				'permission_callback' => '__return_true',
+				'permission_callback' => function () {
+					return is_user_logged_in();
+				},
 				'args'                => array(
-					'uid'   => array(
-						'type'              => 'integer',
-						'default'           => 0,
-						'sanitize_callback' => 'absint',
-					),
 					'token' => array(
 						'type'              => 'string',
-						'default'           => '',
+						'required'          => true,
+						'validate_callback' => static function ( $value ) {
+							return is_string( $value );
+						},
 						'sanitize_callback' => 'sanitize_text_field',
 					),
 				),

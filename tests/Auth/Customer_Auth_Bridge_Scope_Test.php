@@ -4,8 +4,9 @@
  * #42; store-credit audit 2026-11-30 CI-17 + MF-6).
  *
  * Invariants:
- *  1. A customer token only authenticates on /wc/store/ and on
- *     /storedash/v1/credit/me (+ sub-paths). Every other route — other
+ *  1. A customer token only authenticates on /wc/store/, on
+ *     /storedash/v1/credit/me (+ sub-paths) and on /storedash/v1/credit/claim
+ *     (exact). Every other route — other
  *     storedash routes, wp/v2, query-string decoys — is never resolved.
  *  2. guard_route_scope() 403s only requests THIS bridge resolved, only when
  *     the dispatched route is outside the allowlist, and never overrides an
@@ -193,6 +194,7 @@ class Customer_Auth_Bridge_Scope_Test extends TestCase {
 			'store api checkout'   => array( '/wp-json/wc/store/v1/checkout?x=1' ),
 			'credit/me'            => array( '/wp-json/storedash/v1/credit/me' ),
 			'credit/me sub-path'   => array( '/wp-json/storedash/v1/credit/me/history' ),
+			'credit/claim'         => array( '/wp-json/storedash/v1/credit/claim' ),
 		);
 	}
 
@@ -213,6 +215,8 @@ class Customer_Auth_Bridge_Scope_Test extends TestCase {
 		return array(
 			'other credit route'          => array( '/wp-json/storedash/v1/credit/balance' ),
 			'credit/me prefix collision'  => array( '/wp-json/storedash/v1/credit/mexico' ),
+			'credit/claim sub-path'       => array( '/wp-json/storedash/v1/credit/claim/x' ),
+			'credit/claim prefix'         => array( '/wp-json/storedash/v1/credit/claims' ),
 			'core users'                  => array( '/wp-json/wp/v2/users' ),
 			'query string decoy'          => array( '/wp-json/wp/v2/users?x=/wp-json/wc/store/' ),
 			'credit/me decoy in query'    => array( '/wp-json/wp/v2/users?x=/wp-json/storedash/v1/credit/me' ),
@@ -255,11 +259,11 @@ class Customer_Auth_Bridge_Scope_Test extends TestCase {
 		$this->token_resolved_as( 7 );
 		$bridge = StoreDash_Customer_Auth_Bridge::instance();
 
-		foreach ( array( '/wc/store/v1/cart', '/storedash/v1/credit/me', '/storedash/v1/credit/me/x' ) as $route ) {
+		foreach ( array( '/wc/store/v1/cart', '/storedash/v1/credit/me', '/storedash/v1/credit/me/x', '/storedash/v1/credit/claim' ) as $route ) {
 			$this->assertNull( $bridge->guard_route_scope( null, null, new SD_Bridge_Test_REST_Request( $route ) ), "$route must pass" );
 		}
 
-		foreach ( array( '/storedash/v1/credit/balance', '/storedash/v1/credit/mexico', '/wp/v2/users', '/wc/v3/orders', '' ) as $route ) {
+		foreach ( array( '/storedash/v1/credit/balance', '/storedash/v1/credit/mexico', '/storedash/v1/credit/claims', '/wp/v2/users', '/wc/v3/orders', '' ) as $route ) {
 			$blocked = $bridge->guard_route_scope( null, null, new SD_Bridge_Test_REST_Request( $route ) );
 			$this->assertInstanceOf( WP_Error::class, $blocked, "$route must be refused" );
 			$this->assertSame( 'storedash_customer_token_forbidden', $blocked->get_error_code() );

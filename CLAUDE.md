@@ -86,17 +86,21 @@ Requests authenticate via a **real WooCommerce consumer key** (`determine_curren
 `class-storedash-auth-handler.php`. `X-StoreDash-Source` is **NOT** used for authorization.
 Outbound/inbound webhooks sign and verify with **constant-time HMAC** (`X-WooDash-Signature`).
 
-Only four intentional **public** (unauthenticated) routes exist, each with its own gate:
+Only three intentional **public** (unauthenticated) routes exist, each with its own gate:
 - `/ping` — onboarding verification, booleans only, no version exposure (`inc/api/api.php`).
 - `/recover-cart` — cart token + per-IP rate limit (`inc/services/cart/Cart_Recovery.php`).
-- `/credit/claim` — single-use emailed token (hashed, `hash_equals`, expires) + per-IP rate limit
-  (`inc/Credit/Route_Registry.php`). Open issue: the link still acts on a bare GET (audit 2026-12-07 MF-3).
 - `/seo/catalog.txt` — static token, 404 when the SEO module is off or the token is wrong; the data is
   the public storefront (`inc/Seo/Route_Registry.php`).
 
-Do not add unauthenticated privileged routes; do not gate authz on a request header. These four are
+Do not add unauthenticated privileged routes; do not gate authz on a request header. These three are
 the only `permission_callback => '__return_true'` routes — `tests/Auth/Public_Routes_Allow_ListTest.php`
-fails when a fifth appears.
+fails when a fourth appears.
+
+Customer-facing routes (`/credit/me`, `POST /credit/claim`) require a logged-in **customer**: the
+`X-StoreDash-Customer` token (`class-storedash-customer-auth-bridge.php`, which only resolves on
+`/wc/store/` and these two routes) or a WP login — and refuse an identity set by a consumer key
+(`StoreDash_Auth_Handler::authenticated_here()`). `/credit/claim` also needs the emailed single-use
+token: the token proves the email, the login proves the account (audit 2026-12-07 MF-3).
 
 ## Backward compatibility (important, non-obvious)
 

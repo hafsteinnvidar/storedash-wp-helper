@@ -1,7 +1,7 @@
 <?php
 /**
  * StoreDash_Helpers::get_client_ip() — the identity behind every per-IP rate
- * limit on the public routes (/recover-cart, /credit/claim, waitlist, enquiry,
+ * limit on the public routes (/recover-cart, waitlist, enquiry,
  * opt-in, FBT).
  *
  * The rule these tests pin: a forwarded header is believed only after the
