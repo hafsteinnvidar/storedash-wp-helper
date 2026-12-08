@@ -6,7 +6,7 @@ Tested up to: 7.1
 Requires PHP: 7.4
 WC requires at least: 6.0.0
 WC tested up to: 10.9
-Stable tag: 1.37.0
+Stable tag: 1.38.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -142,6 +142,12 @@ Your use of these services is subject to the Storedash Terms of Service
 (https://storedash.app/privacy).
 
 == Changelog ==
+
+= 1.38.0 =
+* Rewards credit (off by default): claiming credit for earlier guest orders now needs the customer to be logged in to their account and confirm. Opening the emailed link alone no longer claims anything, so the orders can only go to the account the link was sent for.
+* Rewards credit: new setting to choose whether customers can pay for gift cards with Rewards credit (allowed by default).
+* Gift cards: when "Refund credit as credit" is off, refunding a gift card bought partly with Rewards credit now only takes back the part the customer gets refunded.
+* Frequently bought together: when your store's rules stop the bundle from being added (for example a required product option), the shopper now sees why instead of "Could not add to cart".
 
 = 1.37.0 =
 * Rewards credit: credit now belongs to the customer's account. Guest orders no longer earn credit.
