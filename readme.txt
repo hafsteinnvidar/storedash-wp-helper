@@ -6,7 +6,7 @@ Tested up to: 7.1
 Requires PHP: 7.4
 WC requires at least: 6.0.0
 WC tested up to: 10.9
-Stable tag: 1.38.0
+Stable tag: 1.39.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -142,6 +142,12 @@ Your use of these services is subject to the Storedash Terms of Service
 (https://storedash.app/privacy).
 
 == Changelog ==
+
+= 1.39.0 =
+* New: Free gift promotions. Set them up in Storedash: when a customer buys a number of items or spends a set amount (on the whole store, or on chosen products, categories, tags or brands), a free gift is added to their cart automatically.
+* The gift only stays while it is in stock. When it sells out, the promotion turns itself off and the texts go away; it comes back on its own when you restock.
+* The cart shows how far the customer is from the gift (for example "Add 1 more item and get the Tote bag free"), and you can write these texts yourself.
+* You can also show a promo box on product pages: above the add to cart button, after the price, after the short description or after the description.
 
 = 1.38.0 =
 * Rewards credit (off by default): claiming credit for earlier guest orders now needs the customer to be logged in to their account and confirm. Opening the emailed link alone no longer claims anything, so the orders can only go to the account the link was sent for.
