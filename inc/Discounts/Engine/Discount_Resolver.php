@@ -333,7 +333,15 @@ class Discount_Resolver {
 	 * @return array
 	 */
 	protected function get_candidates( $context ) {
-		$all = $this->db_handler->get_active_discounts();
+		// Free gift rules never change a price: Gift_Discount_Rule owns them.
+		$all = array_values(
+			array_filter(
+				$this->db_handler->get_active_discounts(),
+				static function ( $discount ) {
+					return ! isset( $discount->rule_type ) || 'gift' !== $discount->rule_type;
+				}
+			)
+		);
 
 		if ( 'cart' === $context ) {
 			return $all;

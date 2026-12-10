@@ -231,6 +231,10 @@ class Cart_Discount_Orchestrator {
 				if ( ! isset( $cart_item['storedash_is_free_item'] ) ) {
 					continue;
 				}
+				// Free gift lines belong to Gift_Discount_Rule, not to a BOGO parent.
+				if ( isset( $cart_item['storedash_gift_rule_id'] ) ) {
+					continue;
+				}
 				$parent = isset( $cart_item['storedash_bogo_parent'] ) ? $cart_item['storedash_bogo_parent'] : '';
 				if ( ! isset( $bogo_winners[ $parent ] ) ) {
 					$cart->remove_cart_item( $cart_item_key );

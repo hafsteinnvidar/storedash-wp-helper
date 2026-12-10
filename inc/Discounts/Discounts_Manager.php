@@ -17,6 +17,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 use StoreDash\Discounts\Engine\Bogo_Discount_Rule;
 use StoreDash\Discounts\Engine\Quantity_Discount_Rule;
+use StoreDash\Discounts\Engine\Gift_Discount_Rule;
 use StoreDash\Discounts\Compat\Display_Price_Scope;
 use StoreDash\Discounts\Compat\WooLentor_Compat;
 use StoreDash\Discounts\Engine\Dynamic_Price_Display;
@@ -55,6 +56,14 @@ class Discounts_Manager {
 	protected $quantity_engine;
 
 	/**
+	 * Free gift engine instance.
+	 *
+	 * @since 1.39.0
+	 * @var Gift_Discount_Rule
+	 */
+	protected $gift_engine;
+
+	/**
 	 * Database handler instance.
 	 *
 	 * @since 1.0.0
@@ -87,6 +96,7 @@ class Discounts_Manager {
 		$this->route_registry  = new Route_Registry();
 		$this->bogo_engine     = new Bogo_Discount_Rule();
 		$this->quantity_engine = new Quantity_Discount_Rule();
+		$this->gift_engine     = new Gift_Discount_Rule();
 		$this->price_display   = new Dynamic_Price_Display();
 		$this->db_handler      = new Discount_DB_Handler();
 		$this->orchestrator    = new Cart_Discount_Orchestrator( null, $this->bogo_engine );
@@ -207,6 +217,10 @@ class Discounts_Manager {
 		// Single cart application point — resolves ALL rule types per line and
 		// applies exactly one winner (display rules now actually charge).
 		$this->orchestrator->register_hooks();
+
+		// Free gift with purchase — adds / removes the gift line after the
+		// orchestrator has priced the cart, plus the shopper-facing texts.
+		$this->gift_engine->register_hooks();
 	}
 
 	/**

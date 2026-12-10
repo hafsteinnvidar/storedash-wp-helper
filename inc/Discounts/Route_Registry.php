@@ -170,7 +170,7 @@ class Route_Registry {
 						'rule_type'     => array(
 							'description' => 'Discount rule type.',
 							'type'        => 'string',
-							'enum'        => array( 'store_wide', 'product', 'category', 'tag', 'brand', 'bogo', 'quantity' ),
+							'enum'        => array( 'store_wide', 'product', 'category', 'tag', 'brand', 'bogo', 'quantity', 'gift' ),
 						),
 						'discount_type' => array(
 							'description' => 'How the discount amount is applied.',

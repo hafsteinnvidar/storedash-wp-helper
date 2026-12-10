@@ -79,6 +79,14 @@ class Store_API_Integration {
 	protected $priority_resolver = null;
 
 	/**
+	 * Free gift engine (lazy loaded).
+	 *
+	 * @since 1.39.0
+	 * @var \StoreDash\Discounts\Engine\Gift_Discount_Rule|null
+	 */
+	protected $gift_engine = null;
+
+	/**
 	 * Re-entrancy guard for the price filters.
 	 *
 	 * Resolving a variable product reads its variation prices, which fires the
@@ -472,6 +480,7 @@ class Store_API_Integration {
 			'total_savings_formatted' => \wc_price( $total_savings ),
 			'has_discounts'           => ! empty( $applied_discounts ),
 			'quantity_offers'         => $this->get_cart_quantity_offers(),
+			'gift_offers'             => $this->get_gift_engine()->cart_offers(),
 		);
 	}
 
@@ -522,6 +531,13 @@ class Store_API_Integration {
 				'readonly'    => true,
 				'items'       => array( 'type' => 'object' ),
 			),
+			'gift_offers'             => array(
+				'description' => __( 'Free gift promotions the cart sees: status (unlocked | progress), the merchant\'s message, what is still missing, colours and the gift. Sold-out gifts are left out.', 'storedash' ),
+				'type'        => 'array',
+				'context'     => array( 'view', 'edit' ),
+				'readonly'    => true,
+				'items'       => array( 'type' => 'object' ),
+			),
 		);
 	}
 
@@ -543,7 +559,18 @@ class Store_API_Integration {
 			'discount_rule_name' => null,
 			'savings'            => 0,
 			'savings_formatted'  => '',
+			'is_free_gift'       => false,
+			'free_gift_label'    => null,
 		);
+
+		// Free gift line (also a free item, so the BOGO branch below fills
+		// price/savings the same way).
+		if ( isset( $cart_item['storedash_gift_rule_id'] ) ) {
+			$data['is_free_gift']    = true;
+			$data['free_gift_label'] = ( isset( $cart_item['storedash_gift_label'] ) && '' !== $cart_item['storedash_gift_label'] )
+				? (string) $cart_item['storedash_gift_label']
+				: __( 'Free gift', 'storedash' );
+		}
 
 		// BOGO free item info
 		if ( ! empty( $cart_item['storedash_is_free_item'] ) ) {
@@ -666,6 +693,18 @@ class Store_API_Integration {
 				'context'     => array( 'view', 'edit' ),
 				'readonly'    => true,
 			),
+			'is_free_gift'       => array(
+				'description' => __( 'Whether this line is a free gift added by a gift-with-purchase rule.', 'storedash' ),
+				'type'        => 'boolean',
+				'context'     => array( 'view', 'edit' ),
+				'readonly'    => true,
+			),
+			'free_gift_label'    => array(
+				'description' => __( 'Merchant label for the free gift line.', 'storedash' ),
+				'type'        => array( 'string', 'null' ),
+				'context'     => array( 'view', 'edit' ),
+				'readonly'    => true,
+			),
 		);
 	}
 
@@ -691,6 +730,7 @@ class Store_API_Integration {
 			'savings'             => null,
 			'savings_formatted'   => null,
 			'quantity_offer'      => $this->get_quantity_offer( $product ),
+			'gift_offer'          => $this->get_gift_engine()->product_offer( $product ),
 		);
 
 		// resolve_for_display(), not resolve(): a variable product has no price
@@ -719,6 +759,7 @@ class Store_API_Integration {
 			'savings'             => $savings,
 			'savings_formatted'   => \wc_price( $savings ),
 			'quantity_offer'      => $data['quantity_offer'],
+			'gift_offer'          => $data['gift_offer'],
 		);
 	}
 
@@ -792,6 +833,12 @@ class Store_API_Integration {
 			),
 			'quantity_offer'      => array(
 				'description' => __( 'Quantity (tiered) discount this product qualifies for: tiers, counting mode and storefront texts.', 'storedash' ),
+				'type'        => array( 'object', 'null' ),
+				'context'     => array( 'view', 'edit' ),
+				'readonly'    => true,
+			),
+			'gift_offer'          => array(
+				'description' => __( 'Free gift promo box for this product: text, position, colours and the gift. Null when none applies or the gift is sold out.', 'storedash' ),
 				'type'        => array( 'object', 'null' ),
 				'context'     => array( 'view', 'edit' ),
 				'readonly'    => true,
@@ -996,6 +1043,19 @@ class Store_API_Integration {
 			$this->db_handler = new Discount_DB_Handler();
 		}
 		return $this->db_handler;
+	}
+
+	/**
+	 * Free gift engine (lazy loaded; shares this integration's DB handler).
+	 *
+	 * @since 1.39.0
+	 * @return \StoreDash\Discounts\Engine\Gift_Discount_Rule
+	 */
+	protected function get_gift_engine() {
+		if ( null === $this->gift_engine ) {
+			$this->gift_engine = new \StoreDash\Discounts\Engine\Gift_Discount_Rule( $this->get_db_handler(), $this->get_matcher() );
+		}
+		return $this->gift_engine;
 	}
 
 	/**

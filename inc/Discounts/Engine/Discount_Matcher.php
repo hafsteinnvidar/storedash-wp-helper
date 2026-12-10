@@ -176,6 +176,7 @@ class Discount_Matcher {
 
 			case 'bogo':
 			case 'quantity':
+			case 'gift':
 				// Cart rule types scope by product target_ids; an empty list
 				// means store-wide, mirroring product_matches_discount() in the
 				// cart engines. This case is only reached via the shared

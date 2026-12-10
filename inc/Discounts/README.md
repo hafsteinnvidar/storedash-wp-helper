@@ -158,6 +158,10 @@ Both modes scope by product `target_ids` **and** `rule_config.target_category_id
 
 Free-item **mechanics** only (no longer a self-contained matching engine). Triggered by the orchestrator, it manages the free/discounted line: sets its price from the product's regular/sale price × `(1 − discount_percent/100)` (0 for a 100% BOGO), hides its quantity/remove controls, syncs its quantity with the parent, removes it with the parent, and adds the "FREE"/"N% OFF" label. The price is derived from the base price (not `get_price()`) so it is **idempotent** across the multiple `before_calculate_totals` firings — a partial (<100%) BOGO no longer compounds each firing (fixed 2026-07-03).
 
+### Gift_Discount_Rule (`rule_type: gift`, since 1.39.0)
+
+Free gift promo. `sync_gifts()` on `woocommerce_before_calculate_totals` @104 adds/fixes/removes one free line per qualifying rule (`storedash_is_free_item` + `storedash_gift_rule_id`, price 0, reuses BOGO free-line display). Qualify = item count or spend (after other discounts) of in-scope lines, via `Discount_Matcher`. Gift only given while `instock` and managed stock covers gift qty + paid units of the same product, so a sold-out gift switches the promo off (texts + product box too). Pure helpers in `Gift_Promotion` (config defaults, evaluate, placeholder fill, colour check). Shopper texts: cart/checkout/mini-cart banners (classic) + `assets/js/free-gift-blocks.js` (blocks), product box via classic hooks and `render_block`. Store API: cart `gift_offers`, item `is_free_gift`/`free_gift_label`, product `gift_offer`. Gift rows are skipped by `Discount_Resolver` and `Discount_Priority_Resolver`; order lines get `_storedash_gift_rule_id`.
+
 ### Quantity_Discount_Rule
 
 Tier **presentation** plus tier-math helpers. Registers the cart-line price display, the product-page tier table, and the tier-pricing stylesheet. The actual per-line tier application is performed by the orchestrator via the resolver.

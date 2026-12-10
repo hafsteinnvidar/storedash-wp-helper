@@ -134,7 +134,7 @@ class Discounts_Sync_Controller extends Abstract_Discounts_Controller {
 			return new WP_Error( 'storedash_missing_supabase_id', 'Supabase ID is required for syncing', array( 'status' => 400 ) );
 		}
 
-		$valid_rule_types = array( 'store_wide', 'product', 'category', 'tag', 'brand', 'bogo', 'quantity' );
+		$valid_rule_types = array( 'store_wide', 'product', 'category', 'tag', 'brand', 'bogo', 'quantity', 'gift' );
 		if ( ! empty( $data['rule_type'] ) && ! in_array( $data['rule_type'], $valid_rule_types, true ) ) {
 			return new WP_Error(
 				'storedash_invalid_rule_type',

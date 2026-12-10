@@ -125,6 +125,11 @@ class Discount_Priority_Resolver {
 				continue;
 			}
 
+			// Free gift rules sit beside price rules, never above them.
+			if ( isset( $discount->rule_type ) && 'gift' === $discount->rule_type ) {
+				continue;
+			}
+
 			if ( ! $this->matcher->discount_applies_to_product( $discount, $product ) ) {
 				continue;
 			}

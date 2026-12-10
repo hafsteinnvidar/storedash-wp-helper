@@ -345,7 +345,13 @@ class Bogo_Discount_Rule {
 		if ( isset( $cart_item['storedash_is_free_item'] ) ) {
 			$discount_percent = isset( $cart_item['storedash_discount_percent'] ) ? $cart_item['storedash_discount_percent'] : 100;
 
-			if ( $discount_percent >= 100 ) {
+			if ( isset( $cart_item['storedash_gift_rule_id'] ) ) {
+				// Free gift line: the merchant's own label (Gift_Discount_Rule).
+				$text  = isset( $cart_item['storedash_gift_label'] ) && '' !== $cart_item['storedash_gift_label']
+					? $cart_item['storedash_gift_label']
+					: __( 'Free gift', 'storedash' );
+				$label = '<span class="storedash-free-label storedash-gift-label" style="color: #4CAF50; font-weight: bold; margin-left: 10px;">' . esc_html( $text ) . '</span>';
+			} elseif ( $discount_percent >= 100 ) {
 				$label = '<span class="storedash-free-label" style="color: #4CAF50; font-weight: bold; margin-left: 10px;">FREE</span>';
 			} else {
 				$label = sprintf(
