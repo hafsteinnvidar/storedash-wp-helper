@@ -58,6 +58,12 @@ class Spend_Handler {
 	const META_RELEASED_PARTIAL = '_storedash_credit_released_partial';
 
 	/**
+	 * Statuses whose credit is held but not yet paid for (deleting such an
+	 * order for good releases it).
+	 */
+	const UNPAID_STATUSES = array( 'pending', 'on-hold', 'checkout-draft' );
+
+	/**
 	 * Ledger.
 	 *
 	 * @var Ledger
@@ -106,6 +112,11 @@ class Spend_Handler {
 	 * so clearing there made the retry after a declined card skip the credit
 	 * (audit 2026-12-02 MF-1).
 	 *
+	 * Order delete = permanent delete only (never trash: untrash restores the
+	 * status with no transition, so the order would keep its credit fee with
+	 * nothing held): HPOS + CPT data stores, and wp_delete_post() on a CPT
+	 * order. Priority 5 = before WC_Post_Data removes the items (10).
+	 *
 	 * @return array[]
 	 */
 	public function hooks(): array {
@@ -115,7 +126,10 @@ class Spend_Handler {
 			array( 'action', 'woocommerce_checkout_create_order_fee_item', array( $this, 'mark_fee_item' ), 10, 4 ),
 			array( 'action', 'woocommerce_checkout_order_processed', array( $this, 'on_classic_order_processed' ), 10, 3 ),
 			array( 'action', 'woocommerce_store_api_checkout_order_processed', array( $this, 'on_store_api_order_processed' ), 10, 1 ),
+			array( 'action', 'woocommerce_before_pay_action', array( $this, 'on_before_pay_action' ), 10, 1 ),
 			array( 'action', 'woocommerce_order_status_changed', array( $this, 'on_status_changed' ), 10, 4 ),
+			array( 'action', 'woocommerce_before_delete_order', array( $this, 'on_before_delete_order' ), 5, 2 ),
+			array( 'action', 'before_delete_post', array( $this, 'on_before_delete_post' ), 5, 1 ),
 			array( 'action', 'storedash_credit_fee_adjusted', array( $this, 'on_fees_adjusted' ), 10, 1 ),
 			array( 'action', 'woocommerce_cart_emptied', array( Credit_Request::class, 'clear' ), 10, 0 ),
 		);
@@ -370,7 +384,7 @@ class Spend_Handler {
 			if ( $order->has_status( 'failed' ) && self::fee_amount_on_order( $order ) > 0 ) {
 				$order->update_status( 'pending' );
 			}
-			$this->reserve( $order, 'spend:' . $order->get_id() );
+			$this->reserve( $order, 'spend:' . $order->get_id(), false, false, true );
 		}
 	}
 
@@ -382,7 +396,7 @@ class Spend_Handler {
 	 */
 	public function on_store_api_order_processed( $order ): void {
 		if ( $order instanceof \WC_Order ) {
-			$this->reserve( $order, 'spend:' . $order->get_id(), true );
+			$this->reserve( $order, 'spend:' . $order->get_id(), true, false, true );
 		}
 	}
 
@@ -394,9 +408,11 @@ class Spend_Handler {
 	 * @param bool      $store_api            Throw a Store API RouteException (400) instead of a plain Exception.
 	 * @param bool      $net_of_refund_credit Reopen after cancel/fail: spend only the fee minus
 	 *                                        what refunds / item returns already gave back (CI-12).
+	 * @param bool      $checkout             At checkout: on failure also take the credit fee line
+	 *                                        off the order before throwing. Other callers: note only.
 	 * @throws \Exception When the balance no longer covers the fee.
 	 */
-	protected function reserve( \WC_Order $order, string $idem_key, bool $store_api = false, bool $net_of_refund_credit = false ): void {
+	protected function reserve( \WC_Order $order, string $idem_key, bool $store_api = false, bool $net_of_refund_credit = false, bool $checkout = false ): void {
 		$fee = self::fee_amount_on_order( $order );
 		if ( $fee <= 0 ) {
 			return;
@@ -457,7 +473,13 @@ class Spend_Handler {
 				: __( 'Rewards credit could not be applied. Please try again.', 'storedash' );
 
 			\StoreDash_Helpers::log_message( 'Rewards credit reserve failed: ' . $result->get_error_message(), 'error', array( 'order_id' => $order->get_id() ) );
-			$order->add_order_note( sprintf( '%s (%s)', __( 'Rewards credit could not be reserved', 'storedash' ), $result->get_error_message() ) );
+			$note = sprintf( '%s (%s)', __( 'Rewards credit could not be reserved', 'storedash' ), $result->get_error_message() );
+			// Checkout saved the order as pending before this hook ran. Left alone it
+			// keeps a discount no credit is held for and can still be paid (order-pay).
+			if ( $checkout && $this->strip_credit_fee( $order ) ) {
+				$note .= ' ' . __( 'The rewards credit was removed from this order.', 'storedash' );
+			}
+			$order->add_order_note( $note );
 
 			if ( $store_api && class_exists( '\Automattic\WooCommerce\StoreApi\Exceptions\RouteException' ) ) {
 				throw new \Automattic\WooCommerce\StoreApi\Exceptions\RouteException( 'storedash_credit_insufficient', esc_html( $message ), 400 );
@@ -488,7 +510,71 @@ class Spend_Handler {
 		}
 	}
 
+	/**
+	 * Remove the credit fee line(s) and recompute totals (no tax recalculation:
+	 * the fee carries no tax). Gift card fee lines are left alone.
+	 *
+	 * @param \WC_Order $order Order.
+	 * @return bool Whether the order no longer carries a credit fee line.
+	 */
+	protected function strip_credit_fee( \WC_Order $order ): bool {
+		try {
+			foreach ( $order->get_items( 'fee' ) as $item_id => $fee ) {
+				if ( '1' === (string) $fee->get_meta( self::FEE_ITEM_META, true ) || self::fee_name() === $fee->get_name() ) {
+					$order->remove_item( $item_id );
+				}
+			}
+			// A resumed order may still say what an earlier, released attempt applied.
+			if ( '' !== (string) $order->get_meta( self::META_APPLIED, true ) ) {
+				$order->update_meta_data( self::META_APPLIED, wc_format_decimal( 0, wc_get_price_decimals() ) );
+			}
+			$order->calculate_totals( false );
+			$order->save();
+			return true;
+		} catch ( \Throwable $e ) {
+			\StoreDash_Helpers::log_message( 'Rewards credit fee strip failed: ' . $e->getMessage(), 'error', array( 'order_id' => $order->get_id() ) );
+			return false;
+		}
+	}
+
 	// ── Release / re-reserve ──────────────────────────────────────────────
+
+	/**
+	 * Classic pay-for-order (`WC_Form_Handler::pay_action`): when an earlier
+	 * decline / cancel released the order's credit, hold it again BEFORE the
+	 * gateway is charged. Credit gone → error notice, which makes core skip
+	 * process_payment (fail-closed); the order itself is left as it is. The
+	 * re-reserve in on_status_changed stays for status changes made elsewhere
+	 * (merchant, gateway webhook), where payment can no longer be stopped.
+	 *
+	 * @param mixed $order Order.
+	 */
+	public function on_before_pay_action( $order ): void {
+		if ( ! $order instanceof \WC_Order || $order instanceof \WC_Order_Refund ) {
+			return;
+		}
+		if ( self::fee_amount_on_order( $order ) <= 0 || '1' !== (string) $order->get_meta( self::META_RELEASED, true ) ) {
+			return; // No credit on the order, or it is still held.
+		}
+
+		try {
+			$this->reserve( $order, 'spend:' . $order->get_id(), false, true );
+		} catch ( \Throwable $e ) {
+			// Never throw: pay_action catches nothing from this hook.
+			if ( ! $e instanceof \Exception ) {
+				\StoreDash_Helpers::log_message( 'Rewards credit reserve before payment failed: ' . $e->getMessage(), 'error', array( 'order_id' => $order->get_id() ) );
+			}
+			wc_add_notice( __( 'The rewards credit used on this order is no longer available, so the order cannot be paid right now. Please try again later or place a new order.', 'storedash' ), 'error' );
+			return;
+		}
+
+		// Held again: make a second decline a real change (pending → failed) that
+		// releases. The failed → pending change itself finds the credit held and
+		// reserves nothing more.
+		if ( $order->has_status( 'failed' ) && '1' !== (string) $order->get_meta( self::META_RELEASED, true ) ) {
+			$order->update_status( 'pending' );
+		}
+	}
 
 	/**
 	 * Release credit when an order is cancelled or fails; re-reserve when a
@@ -577,6 +663,60 @@ class Spend_Handler {
 			\StoreDash_Helpers::log_message( 'Rewards credit re-sync after recalculation failed: ' . $e->getMessage(), 'error', array( 'order_id' => $order->get_id() ) );
 		} finally {
 			$this->is_resyncing = false;
+		}
+	}
+
+	/**
+	 * HPOS / CPT data store permanent delete.
+	 *
+	 * @param int         $order_id Order id.
+	 * @param object|null $order    Order.
+	 */
+	public function on_before_delete_order( $order_id, $order = null ): void {
+		if ( ! $order instanceof \WC_Order ) {
+			$order = wc_get_order( $order_id );
+		}
+		$this->release_deleted( $order );
+	}
+
+	/**
+	 * `wp_delete_post()` on a CPT order.
+	 *
+	 * @param int $post_id Post id.
+	 */
+	public function on_before_delete_post( $post_id ): void {
+		if ( ! function_exists( 'get_post_type' ) || 'shop_order' !== get_post_type( $post_id ) ) {
+			return;
+		}
+		$this->release_deleted( wc_get_order( $post_id ) );
+	}
+
+	/**
+	 * Release what an unpaid order holds before it is deleted for good. A trashed
+	 * order is judged by its status before trash. Both delete hooks can fire for
+	 * one order; the second finds the spend already released.
+	 *
+	 * @param mixed $order Order.
+	 */
+	protected function release_deleted( $order ): void {
+		if ( ! $order instanceof \WC_Order || $order instanceof \WC_Order_Refund ) {
+			return;
+		}
+		$status = (string) $order->get_status();
+		if ( 'trash' === $status ) {
+			$status = (string) $order->get_meta( '_wp_trash_meta_status', true );
+			if ( '' === $status && function_exists( 'get_post_meta' ) ) {
+				$status = (string) get_post_meta( $order->get_id(), '_wp_trash_meta_status', true );
+			}
+			$status = 0 === strpos( $status, 'wc-' ) ? substr( $status, 3 ) : $status;
+		}
+		if ( ! in_array( $status, self::UNPAID_STATUSES, true ) ) {
+			return;
+		}
+		try {
+			$this->release( $order );
+		} catch ( \Throwable $e ) {
+			\StoreDash_Helpers::log_message( 'Rewards credit release on order delete failed: ' . $e->getMessage(), 'error', array( 'order_id' => $order->get_id() ) );
 		}
 	}
 

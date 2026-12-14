@@ -17,22 +17,16 @@ use StoreDash\Credit\Engine\Eligibility;
 require_once __DIR__ . '/../../inc/Credit/Engine/Eligibility.php';
 
 /**
- * WC_Product stub plus the sale schedule getters (WC returns WC_DateTime|null;
- * DateTime has the same getTimestamp()).
+ * Product-like object with prices but no sale schedule getters.
  */
-class Credit_Scheduled_Sale_Product extends WC_Product {
+class Credit_No_Schedule_Product {
 
-	/** @var int|null Unix timestamp. */
-	public $sale_from = null;
-	/** @var int|null Unix timestamp. */
-	public $sale_to = null;
-
-	public function get_date_on_sale_from( $context = 'view' ) {
-		return null === $this->sale_from ? null : ( new DateTime() )->setTimestamp( $this->sale_from );
+	public function get_regular_price() {
+		return '100';
 	}
 
-	public function get_date_on_sale_to( $context = 'view' ) {
-		return null === $this->sale_to ? null : ( new DateTime() )->setTimestamp( $this->sale_to );
+	public function get_sale_price() {
+		return '80';
 	}
 }
 
@@ -43,13 +37,17 @@ class Eligibility_Scheduled_SaleTest extends TestCase {
 
 	const DAY = 86400;
 
-	private function product( string $regular, string $sale, ?int $from = null, ?int $to = null ): Credit_Scheduled_Sale_Product {
-		$p                = new Credit_Scheduled_Sale_Product( 1 );
-		$p->regular_price = $regular;
-		$p->sale_price    = $sale;
-		$p->price         = $regular;
-		$p->sale_from     = $from;
-		$p->sale_to       = $to;
+	/**
+	 * Bootstrap WC_Product with a sale schedule (WC returns WC_DateTime|null;
+	 * DateTime has the same getTimestamp()).
+	 */
+	private function product( string $regular, string $sale, ?int $from = null, ?int $to = null ): WC_Product {
+		$p                    = new WC_Product( 1 );
+		$p->regular_price     = $regular;
+		$p->sale_price        = $sale;
+		$p->price             = $regular;
+		$p->date_on_sale_from = null === $from ? null : ( new DateTime() )->setTimestamp( $from );
+		$p->date_on_sale_to   = null === $to ? null : ( new DateTime() )->setTimestamp( $to );
 		return $p;
 	}
 
@@ -84,10 +82,16 @@ class Eligibility_Scheduled_SaleTest extends TestCase {
 		$this->assertTrue( $e->is_on_sale( $this->product( '100', '99.5' ) ) );
 	}
 
-	public function test_product_without_schedule_getters_keeps_the_sale_price_rule(): void {
+	public function test_product_with_no_schedule_set_keeps_the_sale_price_rule(): void {
 		$p                = new WC_Product( 2 );
 		$p->regular_price = '100';
 		$p->sale_price    = '80';
+		$this->assertTrue( ( new Eligibility() )->is_on_sale( $p ) );
+	}
+
+	public function test_product_without_schedule_getters_keeps_the_sale_price_rule(): void {
+		$p = new Credit_No_Schedule_Product();
+		$this->assertFalse( method_exists( $p, 'get_date_on_sale_from' ) );
 		$this->assertTrue( ( new Eligibility() )->is_on_sale( $p ) );
 	}
 }

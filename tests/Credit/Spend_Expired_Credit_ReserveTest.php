@@ -39,24 +39,12 @@ class Spend_Expired_Credit_ReserveTest extends TestCase {
 		};
 		$GLOBALS['__seo_options'][ Settings::OPTION ] = array( 'enabled' => true );
 
-		// Credit_Request::clear() reads WC()->session; the bootstrap WC() has none.
-		$previous = null;
-		$previous = set_error_handler(
-			static function ( $errno, $errstr, ...$rest ) use ( &$previous ) {
-				if ( false !== strpos( $errstr, '$session' ) ) {
-					return true;
-				}
-				return $previous ? call_user_func( $previous, $errno, $errstr, ...$rest ) : false;
-			}
-		);
-
 		$this->ledger      = new Memory_Ledger();
 		$this->handler     = new Spend_Handler( $this->ledger, new stdClass() );
 		$this->ledger->now = '2026-01-01 00:00:00';
 	}
 
 	protected function tearDown(): void {
-		restore_error_handler();
 		$GLOBALS['__test_price_decimals'] = 2;
 		unset( $GLOBALS['sd_test_user_lookup'], $GLOBALS['__seo_options'][ Settings::OPTION ] );
 	}
@@ -86,6 +74,28 @@ class Spend_Expired_Credit_ReserveTest extends TestCase {
 		$order->total       = 10000.0 - $fee;
 		$order->handler     = $this->handler;
 		return $order;
+	}
+
+	// ── Classic order-pay (CI-25, 2026-12-14) ───────────────────────────
+
+	public function test_order_pay_after_the_spent_credit_expired_takes_nothing_and_lets_payment_go_ahead(): void {
+		$GLOBALS['__credit_test_notices'] = array();
+		$this->seed( 1000 );
+		$order = $this->order( 85, 1000, 'pending' );
+		$this->handler->on_classic_order_processed( 85, array(), $order ); // FIFO takes earn:old.
+
+		$this->expire_old();
+		$order->update_status( 'failed' ); // Declined: the expired row cannot come back.
+		$this->assertSame( 2000.0, $this->ledger->balance( self::KEY ) );
+
+		$this->handler->on_before_pay_action( $order );
+
+		$this->assertSame( array(), $GLOBALS['__credit_test_notices'], 'the expired credit already paid: no block' );
+		$this->assertSame( 2000.0, $this->ledger->balance( self::KEY ), 'no other credit is taken' );
+		$this->assertNull( $this->ledger->find_by_idem( 'spend:85:2' ) );
+		$this->assertSame( '1', $order->meta[ Spend_Handler::META_RELEASED ] );
+		$this->assertSame( 'failed', $order->get_status(), 'nothing held → no need for the pending step' );
+		unset( $GLOBALS['__credit_test_notices'] );
 	}
 
 	private function release_meta( string $idem ): array {

@@ -684,12 +684,45 @@ class Cart_Tracking {
 		$existing_token = get_user_meta( $user->ID, '_woodash_cart_token', true );
 
 		if ( ! empty( $existing_token ) && $existing_token !== $session_token ) {
+			// The guest cart may already be synced to Storedash; dropping only the
+			// local row left it 'active' there until the 10h abandon sweep turned
+			// it into a stray abandoned cart. Tell Storedash to drop it too, but
+			// only for a plain tracked cart: never one tied to a recovery link
+			// (its recovery history would be lost) or one already past 'none'.
+			$send_deleted = 'none' === $this->get_local_recovery_status( $session_token )
+				&& ! Cart_Data::cart_is_pending_recovery( $user->ID );
+
 			$this->delete_cart( $session_token );
+
+			if ( $send_deleted ) {
+				$this->trigger_cart_webhook( 'deleted', array( 'cart_token' => $session_token ) );
+			}
 
 			if ( WC()->session ) {
 				WC()->session->set( 'woodash_cart_token', $existing_token );
 			}
 		}
+	}
+
+	/**
+	 * The local row's recovery_status, or '' when there is no row.
+	 *
+	 * @param string $cart_token
+	 * @return string
+	 */
+	protected function get_local_recovery_status( $cart_token ) {
+		global $wpdb;
+		$table_name = storedash_get_cart_table_name();
+
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name is safe ($wpdb->prefix + constant)
+		$status = $wpdb->get_var(
+			$wpdb->prepare(
+				"SELECT recovery_status FROM $table_name WHERE cart_token = %s",
+				$cart_token
+			)
+		);
+
+		return is_string( $status ) ? $status : '';
 	}
 
 	/**

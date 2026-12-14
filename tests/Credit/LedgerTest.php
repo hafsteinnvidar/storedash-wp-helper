@@ -711,7 +711,7 @@ class LedgerTest extends TestCase {
 		$this->assertNull( $this->ledger->reverse_earn( $earn->id, 50, 'reverse:r2' ), 'nothing left → null, no row' );
 	}
 
-	// ── expire_due ─────────────────────────────────────────────────────
+	// ── expire_batch ───────────────────────────────────────────────────
 
 	public function test_expire_due_writes_one_row_per_earn_and_is_idempotent(): void {
 		$old = $this->earn( 'earn:old', 40, '2026-09-01 00:00:00' );
@@ -719,7 +719,7 @@ class LedgerTest extends TestCase {
 
 		$this->assertSame( 60.0, $this->ledger->balance( 'a@b.is' ), 'balance ignores expired credit before any cron run' );
 
-		$results = $this->ledger->expire_due();
+		$results = $this->ledger->expire_batch()['results'];
 		$this->assertCount( 1, $results );
 		$this->assertSame( Ledger::TYPE_EXPIRE, $results[0]['row']->type );
 		$this->assertSame( -40.0, (float) $results[0]['row']->amount );
@@ -728,7 +728,7 @@ class LedgerTest extends TestCase {
 		$this->assertSame( 0.0, (float) $this->ledger->rows[ $old->id ]->remaining );
 		$this->assertSame( 60.0, (float) $this->ledger->rows[ $new->id ]->remaining );
 
-		$this->assertSame( array(), $this->ledger->expire_due(), 'second run finds nothing' );
+		$this->assertSame( array(), $this->ledger->expire_batch()['results'], 'second run finds nothing' );
 		$this->assertCount( 3, $this->ledger->rows );
 	}
 
@@ -741,7 +741,7 @@ class LedgerTest extends TestCase {
 			}
 		};
 
-		$results = $this->ledger->expire_due();
+		$results = $this->ledger->expire_batch()['results'];
 
 		$this->assertSame( -6.0, (float) $results[0]['row']->amount );
 		$this->assertEquals( array( $e->id => 6.0 ), json_decode( $results[0]['row']->meta, true )['allocated'] );
@@ -756,6 +756,25 @@ class LedgerTest extends TestCase {
 		$this->assertSame( 2, $batch['selected'] );
 		$this->assertSame( 2, $batch['progressed'] );
 		$this->assertCount( 2, $batch['results'] );
+	}
+
+	public function test_expiry_that_throws_is_rolled_back_logged_and_the_batch_goes_on(): void {
+		$a = $this->earn( 'earn:a', 10, '2026-09-01 00:00:00' );
+		$b = $this->earn( 'earn:b', 20, '2026-09-02 00:00:00' );
+		$this->ledger->fail_update_on = (int) $a->id;
+		StoreDash_Helpers::$logs      = array();
+
+		$batch = $this->ledger->expire_batch();
+
+		$this->assertSame( 10.0, (float) $this->ledger->rows[ $a->id ]->remaining, 'failed row rolled back' );
+		$this->assertCount( 1, $batch['results'], 'the next row still expires' );
+		$this->assertSame( 'expire:' . $b->id, $batch['results'][0]['row']->idem_key );
+		$this->assertSame( 1, $batch['progressed'] );
+		$this->assertCount( 1, StoreDash_Helpers::$logs );
+		$this->assertStringContainsString( 'Rewards credit expiry failed', StoreDash_Helpers::$logs[0]['message'] );
+		$this->assertStringContainsString( 'Deadlock', StoreDash_Helpers::$logs[0]['message'] );
+		$this->assertSame( array( 'row_id' => (int) $a->id ), StoreDash_Helpers::$logs[0]['context'] );
+		StoreDash_Helpers::$logs = array();
 	}
 
 	public function test_ci8_failed_write_inside_a_transaction_returns_wp_error_and_rolls_back(): void {
@@ -839,10 +858,10 @@ class LedgerTest extends TestCase {
 
 	public function test_expire_due_self_heals_when_expire_row_exists_but_remaining_was_not_zeroed(): void {
 		$old = $this->earn( 'earn:old', 40, '2026-09-01 00:00:00' );
-		$this->ledger->expire_due();
+		$this->ledger->expire_batch();
 		$this->ledger->rows[ $old->id ]->remaining = 40.0; // simulate a crash between insert and update
 
-		$this->assertSame( array(), $this->ledger->expire_due() );
+		$this->assertSame( array(), $this->ledger->expire_batch()['results'] );
 		$this->assertSame( 0.0, (float) $this->ledger->rows[ $old->id ]->remaining );
 		$this->assertCount( 2, $this->ledger->rows, 'no duplicate expire row' );
 	}
@@ -934,9 +953,9 @@ class LedgerTest extends TestCase {
 		$this->assertSame( 9000, $this->rev( $b->id ) );
 		$this->assertSame( '9000', $reverse['affected'][0]['revision'] );
 
-		// expire_due (a was at 1002; the clock is ahead, so it takes the clock).
+		// expire_batch (a was at 1002; the clock is ahead, so it takes the clock).
 		$this->ledger->now = '2026-12-02 00:00:00';
-		$expired           = $this->ledger->expire_due();
+		$expired           = $this->ledger->expire_batch()['results'];
 		$this->assertCount( 1, $expired );
 		$this->assertSame( 9000, $this->rev( $a->id ) );
 		$this->assertSame( '9000', $expired[0]['affected'][0]['revision'] );

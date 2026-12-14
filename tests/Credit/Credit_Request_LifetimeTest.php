@@ -141,6 +141,6 @@ class Credit_Request_LifetimeTest extends TestCase {
 				$this->assertNotSame( array( Credit_Request::class, 'clear' ), $entry[2] );
 			}
 		}
-		$this->assertSame( 8, count( $this->handler->hooks() ), 'every earlier hook is still registered' );
+		$this->assertSame( 11, count( $this->handler->hooks() ), 'every earlier hook is still registered' );
 	}
 }

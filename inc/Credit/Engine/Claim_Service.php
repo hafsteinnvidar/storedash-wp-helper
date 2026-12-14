@@ -12,7 +12,9 @@
  * it. The claim runs on a POST made while logged in as that same account
  * (`POST storedash/v1/credit/claim` for headless storefronts, the My Account
  * form for classic stores — Claim_Form): it links the orders to the account
- * and earns each one (`earn:{order_id}`; expiry counts from the claim).
+ * and earns each one (`earn:{order_id}`; expiry counts from the claim). An
+ * order still on its way to the earn status is linked only and earns through
+ * Earn_Handler's normal status hook when it gets there.
  * On WooCommerce 11+ a verified email (`woocommerce_customer_email_verified`,
  * incl. via password reset) runs the same claim without a link.
  *
@@ -77,7 +79,7 @@ class Claim_Service {
 	const MAX_ORDERS = 100;
 
 	/**
-	 * Claim requests allowed per IP per window.
+	 * Claim requests allowed per account per window.
 	 */
 	const RATE_MAX    = 20;
 	const RATE_WINDOW = 600;
@@ -93,7 +95,14 @@ class Claim_Service {
 	const LINK_PARAM = 'credit_claim_token';
 
 	/**
-	 * Claim results (REST error codes, `?credit_claim=` on classic stores).
+	 * WooCommerce's `source` for an account made on the block checkout's order
+	 * confirmation page ("create account after checkout").
+	 */
+	const SOURCE_DELAYED_ACCOUNT = 'delayed-account-creation';
+
+	/**
+	 * Claim results: the `status` redeem() answers, and the suffix of the REST
+	 * error code (`storedash_credit_claim_{status}`).
 	 */
 	const RESULT_OK      = 'ok';
 	const RESULT_INVALID = 'invalid';
@@ -128,7 +137,7 @@ class Claim_Service {
 	 */
 	public function hooks(): array {
 		return array(
-			array( 'woocommerce_created_customer', 'on_created_customer', 20, 1 ),
+			array( 'woocommerce_created_customer', 'on_created_customer', 20, 2 ),
 			array( 'woocommerce_customer_email_verified', 'on_email_verified', 5, 1 ),
 		);
 	}
@@ -149,10 +158,25 @@ class Claim_Service {
 	 *
 	 * Never throws — account creation must not fail because of this.
 	 *
-	 * @param int $user_id New user id.
-	 * @return array|null The `claim` object sent, or null when nothing was sent.
+	 * Block checkout's "create account after checkout" creates the account
+	 * first and links the order just placed to it right after this hook, so
+	 * here that order still looks like a past guest order. For that source the
+	 * request waits for the end of the PHP request: by then the order belongs
+	 * to the account and the claim email no longer counts it.
+	 *
+	 * @param int   $user_id       New user id.
+	 * @param array $customer_data WooCommerce's new-customer data (`source`).
+	 * @return array|null The `claim` object sent, or null when nothing was sent (or it was put off).
 	 */
-	public function on_created_customer( $user_id ) {
+	public function on_created_customer( $user_id, $customer_data = array() ) {
+		if ( is_array( $customer_data ) && self::SOURCE_DELAYED_ACCOUNT === ( $customer_data['source'] ?? '' ) ) {
+			$this->defer(
+				function () use ( $user_id ) {
+					$this->on_created_customer( $user_id );
+				}
+			);
+			return null;
+		}
 		try {
 			return $this->request_claim( (int) $user_id );
 		} catch ( \Throwable $e ) {
@@ -243,9 +267,27 @@ class Claim_Service {
 	}
 
 	/**
+	 * Statuses of an order still on its way to the earn status ("in transit").
+	 *
+	 * @param array $settings Normalized settings.
+	 * @return string[]
+	 */
+	public static function in_transit_statuses( array $settings ): array {
+		return 'processing' === ( $settings['earn_on_status'] ?? 'completed' )
+			? array( 'on-hold' )
+			: array( 'processing', 'on-hold' );
+	}
+
+	/**
 	 * Past guest orders this email could claim: customer id 0, billing email =
 	 * the email, created inside the claim window, at the earn status (or a
 	 * later paid one), not earned yet, not fully refunded. Oldest first.
+	 *
+	 * Also the ones still in transit (in_transit_statuses()), which claim()
+	 * links but does not earn: Earn_Handler's status hook earns them when they
+	 * reach the earn status, like any account order. That hook skips orders
+	 * created before credit was switched on, so an in-transit order from before
+	 * then is left out here — neither counted in the email nor linked.
 	 *
 	 * @param string $email Customer key (lower-cased email).
 	 * @return \WC_Order[]
@@ -256,8 +298,11 @@ class Claim_Service {
 		if ( '' === $email ) {
 			return array();
 		}
-		$statuses = self::earn_statuses( $settings );
-		$since    = $this->now() - (int) $settings['claim_past_orders_days'] * self::DAY;
+		$in_transit = self::in_transit_statuses( $settings );
+		$statuses   = array_merge( self::earn_statuses( $settings ), $in_transit );
+		$since      = $this->now() - (int) $settings['claim_past_orders_days'] * self::DAY;
+		$enabled_at = Settings::enabled_at();
+		$earn_from  = '' !== $enabled_at ? strtotime( $enabled_at . ' UTC' ) : false;
 
 		$out = array();
 		foreach ( $this->find_candidate_orders( $email, $since, $statuses ) as $order ) {
@@ -275,6 +320,11 @@ class Claim_Service {
 			}
 			$created = $order->get_date_created();
 			if ( ! $created || $created->getTimestamp() < $since ) {
+				continue;
+			}
+			// In transit: only when Earn_Handler's status hook will earn it later
+			// (same enabled-at cut-off as Earn_Handler::maybe_earn()).
+			if ( in_array( $order->get_status(), $in_transit, true ) && ( false === $earn_from || $created->getTimestamp() < $earn_from ) ) {
 				continue;
 			}
 			if ( '' !== (string) $order->get_meta( Earn_Handler::META_EARNED, true ) ) {
@@ -295,6 +345,8 @@ class Claim_Service {
 	/**
 	 * What claiming would give this email (no writes). Orders that would earn
 	 * nothing (no rule matches, excluded products) are left out of the count.
+	 * Orders still in transit are counted with what they would earn today; that
+	 * credit arrives when the order reaches the earn status, not on the claim.
 	 *
 	 * The orders are still guest orders here; claim() links each to the account
 	 * before it earns. Pass that account so rules gated on the customer (role,
@@ -326,13 +378,16 @@ class Claim_Service {
 	// ── Claim ─────────────────────────────────────────────────────────────
 
 	/**
-	 * Link the account's eligible past guest orders to it and earn each one.
+	 * Link the account's eligible past guest orders to it and earn each one
+	 * that is at the earn status. An order still in transit is linked only: it
+	 * is an account order from now on, so Earn_Handler's status hook earns it
+	 * when it gets there (`credit.earned`, like any account order).
 	 *
 	 * Safe to repeat: linked orders are no longer guest orders, and the earn is
 	 * idempotent (`_storedash_credit_earned` + `earn:{order_id}`).
 	 *
 	 * @param int $user_id User id.
-	 * @return array { orders: int (linked), earned: int, amount: float }
+	 * @return array { orders: int (linked), earned: int (earned now), amount: float (earned now) }
 	 */
 	public function claim( int $user_id ): array {
 		$out  = array(
@@ -344,10 +399,14 @@ class Claim_Service {
 		if ( ! $user ) {
 			return $out;
 		}
-		$settings = Settings::get();
+		$settings      = Settings::get();
+		$earn_statuses = self::earn_statuses( $settings );
 		foreach ( $this->eligible_orders( Ledger::customer_key( (string) $user->user_email ) ) as $order ) {
 			$this->link_order( $order, $user );
 			++$out['orders'];
+			if ( ! in_array( $order->get_status(), $earn_statuses, true ) ) {
+				continue; // In transit: Earn_Handler's status hook earns it later.
+			}
 			$result = $this->earn->maybe_earn( $order, $settings, true );
 			if ( is_array( $result ) && ! empty( $result['row'] ) ) {
 				++$out['earned'];
@@ -365,14 +424,20 @@ class Claim_Service {
 	 * value from the request. The token was issued to one account, so a shopper
 	 * logged in as any other account gets `invalid`.
 	 *
+	 * Rate limited per account, not per IP: a headless storefront calls this
+	 * server-to-server, so every shopper of the store arrives from the same IP
+	 * and one bucket would lock them all out. The IP is only the bucket when
+	 * there is no account (logged out, which is refused anyway).
+	 *
 	 * @param int    $user_id Logged-in user id (0 = logged out → invalid).
 	 * @param string $raw     Raw token from the link.
-	 * @param string $ip      Client IP ('' = unknown, not limited).
+	 * @param string $ip      Client IP, used only when there is no account ('' = unknown, not limited).
 	 * @return array|null { status: ok|invalid|expired|used, orders, earned, amount },
-	 *                    or null when the IP is over the rate limit.
+	 *                    or null when the account is over the rate limit.
 	 */
 	public function redeem( int $user_id, string $raw, string $ip ) {
-		if ( '' !== $ip && ! $this->rate_limit_ok( $ip ) ) {
+		$bucket = $user_id > 0 ? 'u' . $user_id : $ip;
+		if ( '' !== $bucket && ! $this->rate_limit_ok( $bucket ) ) {
 			return null;
 		}
 
@@ -469,20 +534,18 @@ class Claim_Service {
 	 * @return string
 	 */
 	public function claim_url( string $raw ): string {
-		return self::with_query( $this->account_url( null ), array( self::LINK_PARAM => $raw ) );
+		return self::with_query( $this->account_url(), array( self::LINK_PARAM => $raw ) );
 	}
 
 	/**
 	 * The account credit page: the storefront's when the store is headless,
-	 * WooCommerce My Account otherwise. `?credit_claim={status}` when given.
+	 * WooCommerce My Account otherwise.
 	 *
-	 * @param string|null $status ok|invalid|expired|used, or null for none.
 	 * @return string
 	 */
-	public function account_url( $status ): string {
+	public function account_url(): string {
 		$storefront = rtrim( (string) get_option( 'storedash_storefront_url', '' ), '/' );
-		$base       = '' !== $storefront ? $storefront . self::STOREFRONT_CREDIT_PATH : $this->my_account_url();
-		return null === $status ? $base : self::with_query( $base, array( 'credit_claim' => $status ) );
+		return '' !== $storefront ? $storefront . self::STOREFRONT_CREDIT_PATH : $this->my_account_url();
 	}
 
 	/**
@@ -506,6 +569,15 @@ class Claim_Service {
 	public function claim_enabled(): bool {
 		$settings = Settings::get();
 		return ! empty( $settings['enabled'] ) && ! empty( $settings['claim_past_orders'] );
+	}
+
+	/**
+	 * Run a callback at the end of this PHP request.
+	 *
+	 * @param callable $callback Callback.
+	 */
+	protected function defer( callable $callback ): void {
+		add_action( 'shutdown', $callback );
 	}
 
 	/**
@@ -663,13 +735,13 @@ class Claim_Service {
 	}
 
 	/**
-	 * Count one request for an IP; false once it is over the limit.
+	 * Count one request for a bucket; false once it is over the limit.
 	 *
-	 * @param string $ip Client IP.
+	 * @param string $bucket `u{user id}` for an account, else the client IP.
 	 * @return bool
 	 */
-	protected function rate_limit_ok( string $ip ): bool {
-		$key   = 'storedash_credit_claim_rl_' . md5( $ip );
+	protected function rate_limit_ok( string $bucket ): bool {
+		$key   = 'storedash_credit_claim_rl_' . md5( $bucket );
 		$count = (int) get_transient( $key );
 		if ( $count >= self::RATE_MAX ) {
 			return false;

@@ -106,7 +106,6 @@ class Accounts_Only_CreditTest extends TestCase {
 			}
 			return false;
 		};
-		$this->silence_session_warnings();
 		$this->set_auth_flag( false );
 		$this->ledger = new Memory_Ledger();
 	}
@@ -121,7 +120,6 @@ class Accounts_Only_CreditTest extends TestCase {
 	}
 
 	protected function tearDown(): void {
-		restore_error_handler();
 		$GLOBALS['__test_price_decimals'] = 2;
 		unset(
 			$GLOBALS['__seo_options'][ Settings::OPTION ],
@@ -132,19 +130,6 @@ class Accounts_Only_CreditTest extends TestCase {
 		if ( class_exists( 'DK_Test_WP' ) ) {
 			DK_Test_WP::$user_id = 0;
 		}
-	}
-
-	/** Credit_Request::clear() reads WC()->session; the bootstrap WC() has none. */
-	private function silence_session_warnings(): void {
-		$previous = null;
-		$previous = set_error_handler(
-			static function ( $errno, $errstr, ...$rest ) use ( &$previous ) {
-				if ( false !== strpos( $errstr, '$session' ) ) {
-					return true;
-				}
-				return $previous ? call_user_func( $previous, $errno, $errstr, ...$rest ) : false;
-			}
-		);
 	}
 
 	/**

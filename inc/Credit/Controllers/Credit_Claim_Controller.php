@@ -8,7 +8,7 @@
  * emailed token only works for the account it was issued to.
  *
  * 200 `{ status: "ok", orders, earned, amount }`; 400 `storedash_credit_claim_invalid|expired|used`
- * (data.status = the same word); 429 when the IP is over the rate limit.
+ * (data.claim_status = the same word); 429 when the account is over the rate limit.
  *
  * @package StoreDash\Credit\Controllers
  * @since   1.37.0

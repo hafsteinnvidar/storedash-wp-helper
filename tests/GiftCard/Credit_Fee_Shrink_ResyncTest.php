@@ -49,21 +49,9 @@ class Credit_Fee_Shrink_ResyncTest extends TestCase {
 			return $user;
 		};
 		$GLOBALS['__seo_options'][ Settings::OPTION ] = array( 'enabled' => true );
-
-		// Credit_Request::clear() reads WC()->session; the bootstrap WC() has none.
-		$previous = null;
-		$previous = set_error_handler(
-			static function ( $errno, $errstr, ...$rest ) use ( &$previous ) {
-				if ( false !== strpos( $errstr, '$session' ) ) {
-					return true;
-				}
-				return $previous ? call_user_func( $previous, $errno, $errstr, ...$rest ) : false;
-			}
-		);
 	}
 
 	protected function tearDown(): void {
-		restore_error_handler();
 		$GLOBALS['__test_price_decimals'] = 2;
 		unset( $GLOBALS['sd_test_user_lookup'], $GLOBALS['__seo_options'][ Settings::OPTION ] );
 	}

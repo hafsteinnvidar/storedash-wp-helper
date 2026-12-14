@@ -75,6 +75,7 @@ class Earn_And_Fee_MathTest extends TestCase {
 	public function test_credit_paid_part_is_subtracted_unless_allowed(): void {
 		$lines = $this->lines();
 		// Credit is gross: 300 incl. 24% VAT = 241.9355 ex tax (CI-2).
+		// No `spendable` flags = nothing known about what the credit paid for: all of it comes off.
 		$this->assertSame( 758.0645, Earn_Calculator::basis( $lines, $this->settings(), 300.0 ) );
 		$this->assertSame( 940.0, Earn_Calculator::basis( $lines, $this->settings( array( 'earn_basis' => 'subtotal_inc_tax' ) ), 300.0 ), 'inc-tax: gross on both sides' );
 		$this->assertSame( 1000.0, Earn_Calculator::basis( $lines, $this->settings( array( 'earn_on_credit_paid_part' => true ) ), 300.0 ) );
@@ -87,6 +88,86 @@ class Earn_And_Fee_MathTest extends TestCase {
 		$basis = Earn_Calculator::basis( $lines, $this->settings(), 6200.0 );
 		$this->assertSame( 5000.0, $basis );
 		$this->assertSame( 250.0, Earn_Calculator::amount( array( 'kind' => 'percent', 'value' => 5 ), $basis, $this->settings(), 0 ) );
+	}
+
+	// ── credit split over what it could pay for (audit 2026-12-14 CI-3) ──
+
+	public function test_ci3_credit_is_spread_over_spendable_lines_and_only_the_earning_share_comes_off(): void {
+		// Same three lines; credit may pay for the regular line and the excluded
+		// one (a gift card), not the sale line.
+		$lines                 = $this->lines();
+		$lines[0]['spendable'] = true;
+		$lines[1]['spendable'] = false;
+		$lines[2]['spendable'] = true;
+
+		// Spend base 1240 + 372 = 1612. Share on the earning line: 300 × 1240 ÷ 1612 = 230.7692 gross = 186.1042 ex tax.
+		$this->assertSame( 813.8958, Earn_Calculator::basis( $lines, $this->settings(), 300.0 ), 'was 758.0645 when all 300 came off the earning line' );
+		$this->assertSame( 1009.2308, Earn_Calculator::basis( $lines, $this->settings( array( 'earn_basis' => 'subtotal_inc_tax' ) ), 300.0 ) );
+		$this->assertSame( 1000.0, Earn_Calculator::basis( $lines, $this->settings( array( 'earn_on_credit_paid_part' => true ) ), 300.0 ) );
+		$this->assertSame( 0.0, Earn_Calculator::basis( $lines, $this->settings(), 1612.0 ), 'everything spendable paid with credit: nothing earns' );
+		$this->assertSame( 0.0, Earn_Calculator::basis( $lines, $this->settings(), 5000.0 ), 'never negative' );
+	}
+
+	public function test_ci3_gift_card_plus_product_earns_on_the_cash_part_of_the_product(): void {
+		// 10,000 gift card (never earns) + T-shirt 10,000 ex tax (12,400 gross), 10,000 paid with credit.
+		$lines = array(
+			array( 'total' => 10000, 'tax' => 0, 'excluded' => true, 'on_sale' => false, 'spendable' => true ),
+			array( 'total' => 10000, 'tax' => 2400, 'excluded' => false, 'on_sale' => false, 'spendable' => true ),
+		);
+
+		// Credit on the T-shirt: 10,000 × 12,400 ÷ 22,400 = 5,535.71 gross = 4,464.29 ex tax.
+		$basis = Earn_Calculator::basis( $lines, $this->settings(), 10000.0 );
+		$this->assertSame( 5535.7143, $basis, 'was 1,935.48 (96 kr) when the gift card share came off the T-shirt too' );
+		$this->assertSame( 276.0, Earn_Calculator::amount( array( 'kind' => 'percent', 'value' => 5 ), $basis, $this->settings(), 0 ) );
+
+		// Credit could NOT pay for the gift card (spend_on_gift_cards off): all of it is on the T-shirt.
+		$lines[0]['spendable'] = false;
+		$this->assertSame( 1935.4839, Earn_Calculator::basis( $lines, $this->settings(), 10000.0 ) );
+
+		// Whole order paid with credit: nothing earns.
+		$lines[0]['spendable'] = true;
+		$this->assertSame( 0.0, Earn_Calculator::basis( $lines, $this->settings(), 22400.0 ) );
+	}
+
+	public function test_ci3_single_spendable_line_is_unchanged(): void {
+		$plain = array( array( 'total' => 10000, 'tax' => 2400, 'excluded' => false, 'on_sale' => false ) );
+		$flag  = array( array( 'total' => 10000, 'tax' => 2400, 'excluded' => false, 'on_sale' => false, 'spendable' => true ) );
+
+		foreach ( array( 'subtotal_ex_tax', 'subtotal_inc_tax' ) as $mode ) {
+			$s = $this->settings( array( 'earn_basis' => $mode ) );
+			foreach ( array( 1.0, 6200.0, 12400.0, 20000.0 ) as $credit ) {
+				$this->assertSame( Earn_Calculator::basis( $plain, $s, $credit ), Earn_Calculator::basis( $flag, $s, $credit ), "{$mode}, credit {$credit}" );
+			}
+		}
+		$this->assertSame( 5000.0, Earn_Calculator::basis( $flag, $this->settings(), 6200.0 ) );
+	}
+
+	public function test_ci3_credit_that_paid_for_shipping_does_not_come_off_the_goods(): void {
+		// 12,400 gross goods + 1,240 gross shipping (covered), half of it (6,820) paid with credit.
+		$lines = array( array( 'total' => 10000, 'tax' => 2400, 'excluded' => false, 'on_sale' => false, 'spendable' => true ) );
+
+		// Credit on the goods: 6,820 × 12,400 ÷ 13,640 = 6,200 gross = 5,000 ex tax.
+		$this->assertSame( 5000.0, Earn_Calculator::basis( $lines, $this->settings(), 6820.0, 1240.0 ) );
+		$this->assertSame( 0.0, Earn_Calculator::basis( $lines, $this->settings(), 13640.0, 1240.0 ), 'goods + shipping all paid with credit' );
+		$this->assertSame( 4500.0, Earn_Calculator::basis( $lines, $this->settings(), 6820.0, -50.0 ), 'a negative extra is ignored' );
+	}
+
+	public function test_ci3_earning_line_credit_cannot_pay_for_carries_none_of_it(): void {
+		// Sale line earns (earn_on_sale_items on) but credit may not pay for it;
+		// credit may pay for the regular line and the gift card.
+		$lines = array(
+			array( 'total' => 10000, 'tax' => 2400, 'excluded' => false, 'on_sale' => true, 'spendable' => false ),
+			array( 'total' => 10000, 'tax' => 2400, 'excluded' => false, 'on_sale' => false, 'spendable' => true ),
+			array( 'total' => 12400, 'tax' => 0, 'excluded' => true, 'on_sale' => false, 'spendable' => true ),
+		);
+		$s     = $this->settings( array( 'earn_on_sale_items' => true ) );
+
+		// Spend base 24,800; half of the 12,400 credit is on the regular line: 6,200 gross = 5,000 ex tax.
+		$this->assertSame( 15000.0, Earn_Calculator::basis( $lines, $s, 12400.0 ) );
+
+		// No gift card: all the credit is on the regular line (same as before the split).
+		array_pop( $lines );
+		$this->assertSame( 10000.0, Earn_Calculator::basis( $lines, $s, 12400.0 ) );
 	}
 
 	public function test_amount_percent_fixed_and_rounding(): void {

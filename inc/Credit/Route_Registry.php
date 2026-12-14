@@ -8,7 +8,7 @@
  * StoreDash_Customer_Auth_Bridge and only requires a logged-in user.
  * `/credit/claim` (POST) needs the same logged-in customer AND the emailed
  * one-time token: the token proves the email, the login proves the account
- * (rate limited per IP).
+ * (rate limited per account).
  *
  * @package StoreDash\Credit
  * @since   1.17.0

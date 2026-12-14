@@ -545,8 +545,22 @@ class Ledger {
 
 		$this->db_begin();
 		try {
+			$existing = $this->db_find_by_idem( $idem_key );
+			if ( $existing ) {
+				$this->db_commit();
+				return $this->result( $existing, $this->affected_from_meta( $existing ), false );
+			}
+
+			// Re-read the spend under lock: a release with another idem key may
+			// have changed its meta since the read above (audit 2026-12-14 CI-6).
+			$spend      = $this->db_get( (int) $spend->id, true );
+			$spend_meta = $spend ? $this->decode_meta( $spend ) : array();
+			if ( ! $spend || ! empty( $spend_meta['released'] ) ) {
+				$this->db_rollback();
+				return null;
+			}
+
 			$allocation = $this->affected_from_meta( $spend, 'allocated' );
-			$spend_meta = $this->decode_meta( $spend );
 			$before     = array();
 			if ( isset( $spend_meta['partial_restored'] ) && is_array( $spend_meta['partial_restored'] ) ) {
 				foreach ( $spend_meta['partial_restored'] as $id => $amt ) {
@@ -744,19 +758,11 @@ class Ledger {
 	}
 
 	/**
-	 * Expire one batch of credit-holding rows whose expiry has passed.
+	 * Expire at most EXPIRE_BATCH due rows (credit-holding rows whose expiry
+	 * has passed).
 	 *
 	 * Bookkeeping only — the balance query already ignores expired rows. Writes
 	 * one `expire` row per earn row (idem expire:{earn_id}) and zeroes `remaining`.
-	 *
-	 * @return array[] List of { row, affected, created } for rows expired in this run.
-	 */
-	public function expire_due(): array {
-		return $this->expire_batch()['results'];
-	}
-
-	/**
-	 * Expire at most EXPIRE_BATCH due rows.
 	 *
 	 * Each row is re-read under lock inside its transaction, so a claw-back
 	 * that landed after the batch SELECT is not counted again in the expire
@@ -824,6 +830,7 @@ class Ledger {
 				);
 			} catch ( \Throwable $e ) {
 				$this->db_rollback();
+				\StoreDash_Helpers::log_message( 'Rewards credit expiry failed: ' . $e->getMessage(), 'error', array( 'row_id' => (int) $due->id ) );
 			}
 		}
 

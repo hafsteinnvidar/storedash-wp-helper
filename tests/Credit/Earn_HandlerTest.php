@@ -11,6 +11,7 @@
 
 use PHPUnit\Framework\TestCase;
 use StoreDash\Credit\Engine\Earn_Handler;
+use StoreDash\Credit\Engine\Spend_Handler;
 use StoreDash\Credit\Settings;
 
 require_once __DIR__ . '/credit-engine-stubs.php';
@@ -62,12 +63,17 @@ class Earn_HandlerTest extends TestCase {
 			$GLOBALS['__credit_test_orders_query'],
 			$GLOBALS['__credit_test_orders_args'],
 			$GLOBALS['__credit_test_tz_offset'],
+			$GLOBALS['__credit_test_ancestors'],
 			$GLOBALS['sd_test_user_lookup']
 		);
 	}
 
 	private function handler(): Credit_Test_Earn_Handler {
 		return new Credit_Test_Earn_Handler( $this->ledger, new Credit_Test_Rules( array( self::rule() ) ), new Credit_Test_Eligibility() );
+	}
+
+	private function handler_with( array $rules, Credit_Test_Eligibility $eligibility ): Credit_Test_Earn_Handler {
+		return new Credit_Test_Earn_Handler( $this->ledger, new Credit_Test_Rules( $rules ), $eligibility );
 	}
 
 	private static function rule( array $over = array() ): array {
@@ -151,13 +157,44 @@ class Earn_HandlerTest extends TestCase {
 	}
 
 	public function test_mf1_customer_values_are_unique_and_include_account_email(): void {
+		// Account email (user 42 = Old@X.com) differs from the billing email: both are matched.
 		$order                = self::order( 200, 100.0, array( 100 ) );
 		$order->customer_id   = 42;
+		$order->billing_email = 'New@X.com ';
+
+		( $this->handler()->ctx( $order )['is_first_order'] )();
+
+		$this->assertSame( array( 42, 'old@x.com', 'new@x.com' ), $GLOBALS['__credit_test_orders_args']['customer'] );
+
+		// Same address twice (different case / spacing) is sent once.
 		$order->billing_email = 'OLD@x.com ';
 
 		( $this->handler()->ctx( $order )['is_first_order'] )();
 
 		$this->assertSame( array( 42, 'old@x.com' ), $GLOBALS['__credit_test_orders_args']['customer'] );
+	}
+
+	public function test_mf1_earlier_guest_order_under_the_account_email_is_not_first_order(): void {
+		// The only earlier order is a GUEST order placed with the account's email.
+		// The new account order uses another billing email, so neither the id
+		// nor the billing email finds it: only the account email does.
+		$GLOBALS['__credit_test_orders_query'] = self::store(
+			array(
+				array(
+					'id'            => 100,
+					'customer_id'   => 0,
+					'billing_email' => 'old@x.com',
+					'created'       => strtotime( '2026-10-15 00:00:00 UTC' ),
+				),
+			)
+		);
+		$order                = self::order( 200, 100.0, array( 100 ) );
+		$order->customer_id   = 42;
+		$order->billing_email = 'new@x.com';
+
+		$ctx = $this->handler()->ctx( $order );
+
+		$this->assertFalse( ( $ctx['is_first_order'] )(), 'customer arg = ' . wp_json_encode( $GLOBALS['__credit_test_orders_args']['customer'] ) );
 	}
 
 	public function test_mf1_guest_matches_billing_email_only(): void {
@@ -252,6 +289,255 @@ class Earn_HandlerTest extends TestCase {
 		$this->assertEquals( 10.0, (float) $result['row']->amount );
 		$this->assertSame( 'earn:902', $result['row']->idem_key );
 		$this->assertSame( '0.00', $order->get_meta( Earn_Handler::META_EARNED_REFUNDED_BASE ) );
+	}
+
+	// --- Rule category / brand context (audit 2026-12-14 CI-8) ---------------
+
+	/** Base 10% rule plus a 20% rule (higher priority) with the given conditions. */
+	private static function scoped_rules( array $conditions ): array {
+		return array(
+			self::rule(),
+			self::rule(
+				array(
+					'supabase_id' => 'r-scoped',
+					'name'        => '20%',
+					'priority'    => 10,
+					'value'       => 20,
+					'conditions'  => $conditions,
+				)
+			),
+		);
+	}
+
+	/** Order 950 of 100 with one line for the product. */
+	private static function product_order( WC_Product $product ): Credit_Test_Order {
+		$order        = self::order( 950, 100.0, array() );
+		$order->lines = array( new Credit_Test_Line( 100.0, 0.0, $product ) );
+		return $order;
+	}
+
+	/** Variation 21 of product 20. */
+	private static function variation(): WC_Product {
+		$variation            = new WC_Product( 21 );
+		$variation->parent_id = 20;
+		return $variation;
+	}
+
+	public function test_ci8_rule_on_a_parent_category_matches_a_variation_filed_under_a_child(): void {
+		// Product 20 is in "Shirts" (255), a child of "Clothing" (223). The rule targets Clothing.
+		$GLOBALS['__test_hierarchical_taxonomies'] = array( 'product_cat' );
+		$GLOBALS['__credit_test_ancestors']        = array( 'product_cat' => array( 255 => array( 223 ) ) );
+		$eligibility                               = new Credit_Test_Eligibility();
+		$eligibility->terms                        = array( 20 => array( 'product_cat' => array( 255 ) ) );
+		$handler                                   = $this->handler_with( self::scoped_rules( array( 'category_ids' => array( 223 ) ) ), $eligibility );
+		$order                                     = self::product_order( self::variation() );
+
+		$this->assertSame( array( 255, 223 ), $handler->ctx( $order )['category_ids'], 'terms of the PARENT product + their ancestors' );
+
+		$calc = $handler->calculate( $order, Settings::get() );
+
+		$this->assertSame( 'r-scoped', $calc['rule']['supabase_id'] );
+		$this->assertEquals( 20.0, $calc['amount'] );
+	}
+
+	public function test_ci8_rule_on_a_category_does_not_match_a_product_outside_it(): void {
+		$GLOBALS['__test_hierarchical_taxonomies'] = array( 'product_cat' );
+		$GLOBALS['__credit_test_ancestors']        = array(
+			'product_cat' => array(
+				255 => array( 223 ),
+				300 => array( 299 ),
+			),
+		);
+		$eligibility                               = new Credit_Test_Eligibility();
+		$eligibility->terms                        = array(
+			20 => array( 'product_cat' => array( 255 ) ),
+			30 => array( 'product_cat' => array( 300 ) ),
+		);
+		$handler                                   = $this->handler_with( self::scoped_rules( array( 'category_ids' => array( 223 ) ) ), $eligibility );
+		$order                                     = self::product_order( new WC_Product( 30 ) );
+
+		$this->assertSame( array( 300, 299 ), $handler->ctx( $order )['category_ids'] );
+
+		$calc = $handler->calculate( $order, Settings::get() );
+
+		$this->assertSame( 'r1', $calc['rule']['supabase_id'], 'falls to the base rule' );
+		$this->assertEquals( 10.0, $calc['amount'] );
+	}
+
+	public function test_ci8_terms_come_from_the_parent_product_not_the_variation(): void {
+		// Terms filed under the variation id itself are never read (WooCommerce keeps them on the parent).
+		$GLOBALS['__test_hierarchical_taxonomies'] = array( 'product_cat' );
+		$eligibility                               = new Credit_Test_Eligibility();
+		$eligibility->terms                        = array( 21 => array( 'product_cat' => array( 223 ) ) );
+		$handler                                   = $this->handler_with( self::scoped_rules( array( 'category_ids' => array( 223 ) ) ), $eligibility );
+		$order                                     = self::product_order( self::variation() );
+
+		$this->assertSame( array(), $handler->ctx( $order )['category_ids'] );
+		$this->assertSame( 'r1', $handler->calculate( $order, Settings::get() )['rule']['supabase_id'] );
+	}
+
+	public function test_ci8_brand_rule_matches_the_parent_products_brand_without_ancestors(): void {
+		// product_brand is flat in this setup: ancestors are not looked up for it.
+		$GLOBALS['__test_hierarchical_taxonomies'] = array( 'product_cat' );
+		$GLOBALS['__credit_test_ancestors']        = array( 'product_brand' => array( 7 => array( 6 ) ) );
+		$eligibility                               = new Credit_Test_Eligibility();
+		$eligibility->terms                        = array( 20 => array( 'product_brand' => array( 7 ) ) );
+		$order                                     = self::product_order( self::variation() );
+
+		$on_brand = $this->handler_with( self::scoped_rules( array( 'brand_ids' => array( 7 ) ) ), $eligibility );
+		$this->assertSame( array( 7 ), $on_brand->ctx( $order )['brand_ids'] );
+		$this->assertSame( 'r-scoped', $on_brand->calculate( $order, Settings::get() )['rule']['supabase_id'] );
+
+		$on_other = $this->handler_with( self::scoped_rules( array( 'brand_ids' => array( 6 ) ) ), $eligibility );
+		$this->assertSame( 'r1', $on_other->calculate( $order, Settings::get() )['rule']['supabase_id'] );
+	}
+
+	public function test_ci8_terms_of_all_lines_are_merged_once(): void {
+		$GLOBALS['__test_hierarchical_taxonomies'] = array( 'product_cat' );
+		$GLOBALS['__credit_test_ancestors']        = array(
+			'product_cat' => array(
+				255 => array( 223 ),
+				256 => array( 223 ),
+			),
+		);
+		$eligibility                               = new Credit_Test_Eligibility();
+		$eligibility->terms                        = array(
+			20 => array( 'product_cat' => array( 255 ) ),
+			30 => array( 'product_cat' => array( 256, 255 ) ),
+		);
+		$order                                     = self::order( 951, 200.0, array() );
+		$order->lines                              = array(
+			new Credit_Test_Line( 100.0, 0.0, self::variation() ),
+			new Credit_Test_Line( 100.0, 0.0, new WC_Product( 30 ) ),
+			new Credit_Test_Line( 0.0, 0.0, null ), // Deleted product: no terms.
+		);
+
+		$ctx = $this->handler_with( array( self::rule() ), $eligibility )->ctx( $order );
+
+		$this->assertSame( array( 255, 256, 223 ), $ctx['category_ids'] );
+		$this->assertSame( array(), $ctx['brand_ids'] );
+	}
+
+	// --- Credit split over what it could pay for (audit 2026-12-14 CI-3) -----
+
+	/**
+	 * Order 960: gift card (product 8, 12,400, no VAT) + T-shirt (product 7,
+	 * 10,000 ex tax = 12,400 gross), `$credit` of it paid with rewards credit.
+	 */
+	private static function gift_card_order( float $credit ): Credit_Test_Order {
+		$order        = self::order( 960, 24800.0 - $credit, array() );
+		$order->lines = array(
+			new Credit_Test_Line( 12400.0, 0.0, new WC_Product( 8 ) ),
+			new Credit_Test_Line( 10000.0, 2400.0, new WC_Product( 7 ) ),
+		);
+		$order->update_meta_data( Spend_Handler::META_APPLIED, (string) $credit );
+		return $order;
+	}
+
+	private static function gift_card_eligibility(): Credit_Test_Eligibility {
+		$eligibility                = new Credit_Test_Eligibility();
+		$eligibility->gift_card_ids = array( 8 );
+		return $eligibility;
+	}
+
+	public function test_ci3_credit_that_paid_for_a_gift_card_does_not_come_off_the_product(): void {
+		$handler = $this->handler_with( array( self::rule() ), self::gift_card_eligibility() );
+		$order   = self::gift_card_order( 12400.0 );
+
+		$ctx = $handler->ctx( $order );
+		$this->assertSame( array( true, true ), array_column( $ctx['lines'], 'spendable' ) );
+		$this->assertSame( array( true, false ), array_column( $ctx['lines'], 'excluded' ), 'the gift card never earns' );
+		$this->assertSame( 0.0, $ctx['spend_extra'] );
+
+		// Half of the credit is on the T-shirt: 6,200 gross = 5,000 ex tax → basis 5,000, 10% = 500.
+		$calc = $handler->calculate( $order, Settings::get() );
+		$this->assertNotNull( $calc, 'earned nothing: all 12,400 credit came off the T-shirt' );
+		$this->assertEquals( 500.0, $calc['amount'] );
+	}
+
+	public function test_ci3_whole_order_paid_with_credit_earns_nothing(): void {
+		$handler = $this->handler_with( array( self::rule() ), self::gift_card_eligibility() );
+
+		$this->assertNull( $handler->calculate( self::gift_card_order( 24800.0 ), Settings::get() ) );
+	}
+
+	public function test_ci3_gift_card_credit_cannot_pay_for_takes_none_of_it(): void {
+		$GLOBALS['__seo_options'][ Settings::OPTION ]['spend_on_gift_cards'] = false;
+		$handler = $this->handler_with( array( self::rule() ), self::gift_card_eligibility() );
+		$order   = self::gift_card_order( 6200.0 );
+
+		$this->assertSame( array( false, true ), array_column( $handler->ctx( $order )['lines'], 'spendable' ) );
+		// All 6,200 is on the T-shirt: 5,000 ex tax off → basis 5,000.
+		$this->assertEquals( 500.0, $handler->calculate( $order, Settings::get() )['amount'] );
+	}
+
+	public function test_ci3_sale_line_follows_spend_on_sale_items(): void {
+		$eligibility           = new Credit_Test_Eligibility();
+		$eligibility->sale_ids = array( 8 );
+		$handler               = $this->handler_with( array( self::rule() ), $eligibility );
+		$order                 = self::gift_card_order( 6200.0 ); // Product 8 is a sale item here.
+
+		$this->assertSame( array( false, true ), array_column( $handler->ctx( $order )['lines'], 'spendable' ) );
+		$this->assertEquals( 500.0, $handler->calculate( $order, Settings::get() )['amount'], 'credit cannot pay for sale items: all of it is on the T-shirt' );
+
+		$GLOBALS['__seo_options'][ Settings::OPTION ]['spend_on_sale_items'] = true;
+
+		$this->assertSame( array( true, true ), array_column( $handler->ctx( $order )['lines'], 'spendable' ) );
+		// Half of 6,200 is on the T-shirt: 3,100 gross = 2,500 ex tax → basis 7,500.
+		$this->assertEquals( 750.0, $handler->calculate( $order, Settings::get() )['amount'] );
+	}
+
+	public function test_ci3_shipping_takes_its_share_only_when_credit_covers_shipping(): void {
+		// T-shirt 12,400 gross + shipping 1,240 gross, 6,820 paid with credit.
+		$order                 = self::order( 961, 6820.0, array() );
+		$order->lines          = array( new Credit_Test_Line( 10000.0, 2400.0, new WC_Product( 7 ) ) );
+		$order->shipping_total = 1000.0;
+		$order->shipping_tax   = 240.0;
+		$order->update_meta_data( Spend_Handler::META_APPLIED, '6820' );
+
+		// Off (default): all 6,820 is on the T-shirt = 5,500 ex tax → basis 4,500.
+		$this->assertSame( 0.0, $this->handler()->ctx( $order )['spend_extra'] );
+		$this->assertEquals( 450.0, $this->handler()->calculate( $order, Settings::get() )['amount'] );
+
+		$GLOBALS['__seo_options'][ Settings::OPTION ]['spend_covers_shipping'] = true;
+
+		// On: 6,820 × 12,400 ÷ 13,640 = 6,200 on the T-shirt = 5,000 ex tax → basis 5,000.
+		$this->assertSame( 1240.0, $this->handler()->ctx( $order )['spend_extra'] );
+		$this->assertEquals( 500.0, $this->handler()->calculate( $order, Settings::get() )['amount'] );
+	}
+
+	public function test_ci3_single_product_order_earns_on_the_cash_half_as_before(): void {
+		$order        = self::order( 962, 6200.0, array() );
+		$order->lines = array( new Credit_Test_Line( 10000.0, 2400.0, new WC_Product( 7 ) ) );
+		$order->update_meta_data( Spend_Handler::META_APPLIED, '6200' );
+
+		$this->assertEquals( 500.0, $this->handler()->calculate( $order, Settings::get() )['amount'] );
+	}
+
+	public function test_ci3_lines_are_marked_only_when_credit_was_spent_and_must_not_earn(): void {
+		$handler = $this->handler_with( array( self::rule() ), self::gift_card_eligibility() );
+
+		$no_credit = self::gift_card_order( 0.0 );
+		$ctx       = $handler->ctx( $no_credit );
+		$this->assertArrayNotHasKey( 'spendable', $ctx['lines'][0] );
+		$this->assertSame( 0.0, $ctx['spend_extra'] );
+		$this->assertEquals( 1000.0, $handler->calculate( $no_credit, Settings::get() )['amount'] );
+
+		$GLOBALS['__seo_options'][ Settings::OPTION ]['earn_on_credit_paid_part'] = true;
+		$order = self::gift_card_order( 12400.0 );
+		$this->assertArrayNotHasKey( 'spendable', $handler->ctx( $order )['lines'][0] );
+		$this->assertEquals( 1000.0, $handler->calculate( $order, Settings::get() )['amount'], 'credit-paid part earns too' );
+	}
+
+	public function test_ci3_line_whose_product_is_gone_is_not_spendable(): void {
+		$order        = self::gift_card_order( 6200.0 );
+		$order->lines = array(
+			new Credit_Test_Line( 12400.0, 0.0, null ),
+			new Credit_Test_Line( 10000.0, 2400.0, new WC_Product( 7 ) ),
+		);
+
+		$this->assertSame( array( false, true ), array_column( $this->handler()->ctx( $order )['lines'], 'spendable' ) );
+		$this->assertEquals( 500.0, $this->handler()->calculate( $order, Settings::get() )['amount'] );
 	}
 
 	// --- CI-4 -------------------------------------------------------------

@@ -37,19 +37,34 @@ class Earn_Calculator {
 	 * amount, so in ex-tax mode it is scaled by basis ÷ gross of the eligible
 	 * lines before it is taken off (audit 2026-12-02 CI-2).
 	 *
-	 * @param array[] $lines          Each: { total: float (ex tax, after discounts), tax: float, excluded: bool, on_sale: bool }.
+	 * Credit can also pay for things that never earn (gift cards, sale items,
+	 * shipping). It is spread pro-rata over everything it could pay for
+	 * (`spendable` lines + `$spend_extra`), and only the share that lands on
+	 * earning lines is taken off (audit 2026-12-14 CI-3). With no spend
+	 * information (no `spendable` line, no `$spend_extra`) all of it is taken
+	 * off the earning lines.
+	 *
+	 * @param array[] $lines          Each: { total: float (ex tax, after discounts), tax: float, excluded: bool, on_sale: bool, spendable?: bool (credit may pay for the line) }.
 	 * @param array   $settings       Normalized settings.
 	 * @param float   $credit_applied Credit spent on this order (positive).
+	 * @param float   $spend_extra    Gross amount credit could pay for besides the lines (shipping when covered).
 	 * @return float Never negative.
 	 */
-	public static function basis( array $lines, array $settings, float $credit_applied = 0.0 ): float {
+	public static function basis( array $lines, array $settings, float $credit_applied = 0.0, float $spend_extra = 0.0 ): float {
 		$mode        = $settings['earn_basis'] ?? 'subtotal_ex_tax';
 		$on_sale_ok  = ! empty( $settings['earn_on_sale_items'] );
 		$include_tax = 'subtotal_inc_tax' === $mode;
 		$basis       = 0.0;
 		$gross       = 0.0;
+		$spend_base  = max( 0.0, $spend_extra );
+		$overlap     = 0.0;
 
 		foreach ( $lines as $line ) {
+			$line_gross = (float) ( $line['total'] ?? 0 ) + (float) ( $line['tax'] ?? 0 );
+			$spendable  = ! empty( $line['spendable'] );
+			if ( $spendable ) {
+				$spend_base += $line_gross;
+			}
 			if ( ! empty( $line['excluded'] ) ) {
 				continue;
 			}
@@ -57,14 +72,19 @@ class Earn_Calculator {
 				continue;
 			}
 			$basis += (float) ( $line['total'] ?? 0 );
-			$gross += (float) ( $line['total'] ?? 0 ) + (float) ( $line['tax'] ?? 0 );
+			$gross += $line_gross;
 			if ( $include_tax ) {
 				$basis += (float) ( $line['tax'] ?? 0 );
+			}
+			if ( $spendable ) {
+				$overlap += $line_gross;
 			}
 		}
 
 		if ( empty( $settings['earn_on_credit_paid_part'] ) && $credit_applied > 0 ) {
-			$deduct = ( $include_tax || $gross <= 0 ) ? $credit_applied : $credit_applied * ( $basis / $gross );
+			// Share of the credit that paid for earning lines (all of it when unknown).
+			$paid   = $spend_base > 0 ? $credit_applied * min( 1.0, $overlap / $spend_base ) : $credit_applied;
+			$deduct = ( $include_tax || $gross <= 0 ) ? $paid : $paid * ( $basis / $gross );
 			$basis -= $deduct;
 		}
 

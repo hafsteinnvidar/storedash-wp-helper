@@ -277,7 +277,8 @@ class Earn_Handler {
 		$basis = Earn_Calculator::basis(
 			$context['lines'],
 			$settings,
-			(float) $order->get_meta( Spend_Handler::META_APPLIED, true )
+			(float) $order->get_meta( Spend_Handler::META_APPLIED, true ),
+			(float) $context['spend_extra']
 		);
 		// Refunds made before the earn never earn (later ones are reversed pro-rata).
 		$refunded_before = (float) $order->get_total_refunded();
@@ -322,17 +323,26 @@ class Earn_Handler {
 		$categories = array();
 		$brands     = array();
 
+		// Credit paid part of this order and that part must not earn: mark what
+		// the credit could pay for, so only its share of the earning lines is
+		// taken off the basis (Earn_Calculator::basis).
+		$split_credit = empty( $settings['earn_on_credit_paid_part'] ) && (float) $order->get_meta( Spend_Handler::META_APPLIED, true ) > 0;
+
 		foreach ( $order->get_items( 'line_item' ) as $item ) {
 			if ( ! $item instanceof \WC_Order_Item_Product ) {
 				continue;
 			}
 			$product = $item->get_product();
-			$lines[] = array(
+			$line    = array(
 				'total'    => (float) $item->get_total(),
 				'tax'      => (float) $item->get_total_tax(),
 				'excluded' => ! $product || $this->eligibility->excluded_from_earn( $product, $settings ),
 				'on_sale'  => $product ? $this->eligibility->is_on_sale( $product ) : false,
 			);
+			if ( $split_credit ) {
+				$line['spendable'] = $product && $this->credit_could_pay_for( $product, $settings, $line['on_sale'] );
+			}
+			$lines[] = $line;
 			if ( $product ) {
 				$pid        = $product->get_parent_id() ? (int) $product->get_parent_id() : (int) $product->get_id();
 				$categories = array_merge( $categories, $this->eligibility->get_product_terms( $pid, 'product_cat' ) );
@@ -355,13 +365,18 @@ class Earn_Handler {
 			}
 		}
 
+		// Rule start/end dates are checked against the moment the order was
+		// placed, not the moment it earns (status hook or claim, often days later).
+		$placed_at = $order->get_date_created();
+
 		return array(
 			'lines'          => $lines,
+			'spend_extra'    => ( $split_credit && ! empty( $settings['spend_covers_shipping'] ) ) ? max( 0.0, (float) $order->get_shipping_total() + (float) $order->get_shipping_tax() ) : 0.0,
 			'order_total'    => (float) $order->get_total(),
 			'roles'          => $roles,
 			'category_ids'   => $categories,
 			'brand_ids'      => $brands,
-			'now'            => time(),
+			'now'            => $placed_at ? $placed_at->getTimestamp() : time(),
 			'is_first_order' => static function () use ( $order, $customer_id ) {
 				// Match on customer id, account email OR the billing email typed now:
 				// the billing email is shopper-editable, so it alone would make any
@@ -397,6 +412,28 @@ class Earn_Handler {
 				return empty( $others );
 			},
 		);
+	}
+
+	/**
+	 * Whether rewards credit may pay for a product line. Same rules as the
+	 * eligible base in Spend_Handler::cart_state().
+	 *
+	 * @param \WC_Product $product  Product (or variation).
+	 * @param array       $settings Normalized settings.
+	 * @param bool        $on_sale  Eligibility::is_on_sale() of the product.
+	 * @return bool
+	 */
+	protected function credit_could_pay_for( $product, array $settings, bool $on_sale ): bool {
+		if ( $this->eligibility->product_excluded( $product, $settings ) ) {
+			return false;
+		}
+		if ( empty( $settings['spend_on_sale_items'] ) && $on_sale ) {
+			return false;
+		}
+		if ( empty( $settings['spend_on_gift_cards'] ) && $this->eligibility->is_gift_card( $product ) ) {
+			return false;
+		}
+		return true;
 	}
 
 	/**

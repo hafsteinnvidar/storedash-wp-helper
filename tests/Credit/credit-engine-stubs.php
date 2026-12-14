@@ -47,17 +47,17 @@ if ( ! function_exists( 'wc_format_decimal' ) ) {
 	}
 }
 
-if ( ! function_exists( 'date_i18n' ) ) {
-	// Mirrors WP >= 5.3: the timestamp is treated as "local", i.e. formatted as-is.
-	function date_i18n( $format, $timestamp = false, $gmt = false ) {
-		return gmdate( $format, (int) $timestamp );
-	}
-}
-
 if ( ! function_exists( 'wp_date' ) ) {
 	// Real UTC timestamp → store timezone, offset from `__credit_test_tz_offset` (seconds).
 	function wp_date( $format, $timestamp = null, $timezone = null ) {
 		return gmdate( $format, (int) $timestamp + (int) ( $GLOBALS['__credit_test_tz_offset'] ?? 0 ) );
+	}
+}
+
+if ( ! function_exists( 'get_ancestors' ) ) {
+	// Ancestor term ids from `$GLOBALS['__credit_test_ancestors'][ taxonomy ][ term_id ]`.
+	function get_ancestors( $object_id = 0, $object_type = '', $resource_type = '' ) {
+		return $GLOBALS['__credit_test_ancestors'][ $object_type ][ (int) $object_id ] ?? array();
 	}
 }
 
@@ -94,10 +94,12 @@ class Credit_Test_Line extends WC_Order_Item_Product {
  * Order double: line items, created date, refunds, meta delete.
  */
 class Credit_Test_Order extends WC_Order {
-	public $lines        = array();
-	public $refunded     = 0.0;
-	public $refund_list  = array();
-	public $date_created = null;
+	public $lines          = array();
+	public $refunded       = 0.0;
+	public $refund_list    = array();
+	public $date_created   = null;
+	public $shipping_total = 0.0;
+	public $shipping_tax   = 0.0;
 
 	public function __construct() {
 		$this->date_created = new DateTime( '2026-11-01 00:00:00', new DateTimeZone( 'UTC' ) );
@@ -110,6 +112,12 @@ class Credit_Test_Order extends WC_Order {
 	}
 	public function get_total_refunded() {
 		return $this->refunded;
+	}
+	public function get_shipping_total() {
+		return $this->shipping_total;
+	}
+	public function get_shipping_tax() {
+		return $this->shipping_tax;
 	}
 	public function get_refunds() {
 		return $this->refund_list;
@@ -134,16 +142,30 @@ class Credit_Test_Rules {
 }
 
 /**
- * Eligibility double: nothing excluded, nothing on sale, no terms.
+ * Eligibility double: nothing excluded, nothing on sale, no gift cards, no
+ * terms — unless a test fills the lists below (product ids).
  */
 class Credit_Test_Eligibility {
-	public function excluded_from_earn( $product, $settings ) {
+	/** @var int[] Product ids that are gift cards (never earn). */
+	public $gift_card_ids = array();
+	/** @var int[] Product ids on sale. */
+	public $sale_ids = array();
+	/** @var array Term ids: [ product id ][ taxonomy ] => int[]. */
+	public $terms = array();
+
+	public function product_excluded( $product, $settings ) {
 		return false;
+	}
+	public function is_gift_card( $product ) {
+		return $product && in_array( (int) $product->get_id(), $this->gift_card_ids, true );
+	}
+	public function excluded_from_earn( $product, $settings ) {
+		return $this->is_gift_card( $product ) || $this->product_excluded( $product, $settings );
 	}
 	public function is_on_sale( $product ) {
-		return false;
+		return $product && in_array( (int) $product->get_id(), $this->sale_ids, true );
 	}
 	public function get_product_terms( $pid, $taxonomy ) {
-		return array();
+		return $this->terms[ (int) $pid ][ $taxonomy ] ?? array();
 	}
 }

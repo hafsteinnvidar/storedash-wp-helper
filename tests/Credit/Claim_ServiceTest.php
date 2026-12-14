@@ -64,7 +64,11 @@ class Claim_Test_Service extends Claim_Service {
 	public $queries  = array();
 	public $user_meta_values = array();
 	public $throw_on_send    = false;
+	public $deferred         = array();
 
+	protected function defer( callable $callback ): void {
+		$this->deferred[] = $callback; // The test runs it, as the end of the request would.
+	}
 	protected function now(): int {
 		return $this->clock;
 	}
@@ -100,9 +104,9 @@ class Claim_Test_Service extends Claim_Service {
 		$this->sent[] = $claim;
 		return true;
 	}
-	protected function rate_limit_ok( string $ip ): bool {
-		$this->hits[ $ip ] = ( $this->hits[ $ip ] ?? 0 ) + 1;
-		return $this->hits[ $ip ] <= self::RATE_MAX;
+	protected function rate_limit_ok( string $bucket ): bool {
+		$this->hits[ $bucket ] = ( $this->hits[ $bucket ] ?? 0 ) + 1;
+		return $this->hits[ $bucket ] <= self::RATE_MAX;
 	}
 }
 
@@ -220,7 +224,11 @@ class Claim_ServiceTest extends TestCase {
 		return $order;
 	}
 
-	/** Two eligible (1000, 2000) + one of every ineligible kind. */
+	/**
+	 * Two eligible at the earn status (1000, 2000), one eligible but still in
+	 * transit (106: linked on the claim, earns on completion) + one of every
+	 * ineligible kind.
+	 */
 	private function seed_orders(): void {
 		$this->service->orders = array(
 			$this->order( 101, 1000 ),
@@ -228,10 +236,18 @@ class Claim_ServiceTest extends TestCase {
 			$this->order( 103, 5000, array( 'customer_id' => 7 ) ),                                   // Someone's account order.
 			$this->order( 104, 5000, array( 'email' => 'other@example.com' ) ),                      // Other email.
 			$this->order( 105, 5000, array( 'created' => '2025-11-01 00:00:00' ) ),                  // Outside 365 days.
-			$this->order( 106, 5000, array( 'status' => 'processing' ) ),                            // Earn status is completed.
+			$this->order(
+				106,
+				5000,
+				array(
+					'status'  => 'processing',
+					'created' => '2026-11-30 10:00:00',
+				)
+			),                                                                                         // In transit, placed after credit was switched on.
 			$this->order( 107, 5000, array( 'meta' => array( Earn_Handler::META_EARNED => '500' ) ) ), // Already earned.
 			$this->order( 108, 5000, array( 'refunded' => 5000.0 ) ),                                // Fully refunded.
 			$this->order( 109, 5000, array( 'status' => 'cancelled' ) ),
+			$this->order( 111, 5000, array( 'status' => 'processing' ) ),                            // In transit, but from before credit was switched on: the earn hook would skip it.
 		);
 	}
 
@@ -265,7 +281,7 @@ class Claim_ServiceTest extends TestCase {
 			$hooks[ $hook[0] ] = $hook;
 		}
 
-		$this->assertSame( array( 'woocommerce_created_customer', 'on_created_customer', 20, 1 ), $hooks['woocommerce_created_customer'] );
+		$this->assertSame( array( 'woocommerce_created_customer', 'on_created_customer', 20, 2 ), $hooks['woocommerce_created_customer'], 'needs the customer data (source) too' );
 		$this->assertSame( 'on_email_verified', $hooks['woocommerce_customer_email_verified'][1] );
 		$this->assertLessThan( 10, $hooks['woocommerce_customer_email_verified'][2], 'must run before wc_update_new_customer_past_orders (10)' );
 	}
@@ -282,9 +298,9 @@ class Claim_ServiceTest extends TestCase {
 			$this->service->eligible_orders( 'Anna@Example.com' )
 		);
 
-		$this->assertSame( array( 101, 102 ), $ids );
+		$this->assertSame( array( 101, 102, 106 ), $ids, '106 is in transit and would earn on completion; 111 would not' );
 		$this->assertSame( 'anna@example.com', $this->service->queries[0]['email'] );
-		$this->assertSame( array( 'completed' ), $this->service->queries[0]['statuses'] );
+		$this->assertSame( array( 'completed', 'processing', 'on-hold' ), $this->service->queries[0]['statuses'] );
 		$this->assertSame( strtotime( '2025-12-02 15:00:00 UTC' ), $this->service->queries[0]['since'] );
 	}
 
@@ -299,7 +315,8 @@ class Claim_ServiceTest extends TestCase {
 			$this->service->eligible_orders( self::EMAIL )
 		);
 
-		$this->assertSame( array( 101, 102, 106 ), $ids );
+		$this->assertSame( array( 101, 102, 106, 111 ), $ids, 'processing IS the earn status here, so 111 is claimed like a completed order' );
+		$this->assertSame( array( 'processing', 'completed', 'on-hold' ), $this->service->queries[0]['statuses'] );
 	}
 
 	public function test_estimate_writes_nothing(): void {
@@ -307,8 +324,8 @@ class Claim_ServiceTest extends TestCase {
 
 		$estimate = $this->service->estimate( self::EMAIL );
 
-		$this->assertSame( 2, $estimate['order_count'] );
-		$this->assertSame( 300.0, $estimate['amount'] );
+		$this->assertSame( 3, $estimate['order_count'], '101 + 102 + in-transit 106' );
+		$this->assertSame( 800.0, $estimate['amount'] );
 		$this->assertSame( array(), $this->ledger->rows );
 		$this->assertSame( 0, $this->service->orders[0]->customer_id );
 		$this->assertSame( array(), $this->service->orders[0]->notes );
@@ -331,8 +348,8 @@ class Claim_ServiceTest extends TestCase {
 				'first_name'       => 'Anna',
 				'claim_url'        => 'https://shop.example/my-account/?credit_claim_token=' . $raw,
 				'expires_at'       => '2026-12-09T15:00:00Z',
-				'order_count'      => 2,
-				'estimated_amount' => '300.00',
+				'order_count'      => 3,
+				'estimated_amount' => '800.00',
 				'currency'         => 'ISK',
 				'token_id'         => substr( $hash, 0, 12 ),
 			),
@@ -380,7 +397,7 @@ class Claim_ServiceTest extends TestCase {
 		$this->assertSame( 'Bára', $this->service->request_claim( self::UID )['first_name'] );
 
 		$this->service->user_meta_values = array();
-		$this->service->orders[1]->first_name = 'Sigga';
+		$this->service->orders[5]->first_name = 'Sigga';
 		$this->assertSame( 'Sigga', $this->service->request_claim( self::UID )['first_name'], 'latest eligible order' );
 	}
 
@@ -463,7 +480,7 @@ class Claim_ServiceTest extends TestCase {
 		$this->assertSame(
 			array(
 				'status' => 'ok',
-				'orders' => 2,
+				'orders' => 3,
 				'earned' => 2,
 				'amount' => 300.0,
 			),
@@ -471,6 +488,9 @@ class Claim_ServiceTest extends TestCase {
 		);
 		$this->assertSame( self::UID, $this->service->orders[0]->customer_id );
 		$this->assertSame( self::UID, $this->service->orders[1]->customer_id );
+		$this->assertSame( self::UID, $this->service->orders[5]->customer_id, 'in-transit 106 is linked' );
+		$this->assertNull( $this->ledger->find_by_idem( 'earn:106' ), '...but not earned by the claim' );
+		$this->assertSame( 0, $this->service->orders[9]->customer_id, 'in transit from before credit was switched on: untouched' );
 		$this->assertSame( 0, $this->service->orders[3]->customer_id, 'other email untouched' );
 		$this->assertSame( 0, $this->service->orders[4]->customer_id, 'outside the window untouched' );
 
@@ -532,12 +552,24 @@ class Claim_ServiceTest extends TestCase {
 		$this->assertSame( 0, $this->service->tokens[ self::UID ]['used'], 'a refused claim stays unused' );
 	}
 
-	public function test_redeem_is_rate_limited_per_ip(): void {
+	/**
+	 * Per account, not per IP: a headless storefront calls from one server IP
+	 * for every shopper, so an IP bucket would lock the whole store out.
+	 */
+	public function test_redeem_is_rate_limited_per_account(): void {
 		for ( $i = 0; $i < Claim_Service::RATE_MAX; $i++ ) {
 			$this->assertNotNull( $this->service->redeem( self::UID, 'x', '9.9.9.9' ) );
 		}
 		$this->assertNull( $this->service->redeem( self::UID, 'x', '9.9.9.9' ) );
-		$this->assertNotNull( $this->service->redeem( self::UID, 'x', '8.8.8.8' ), 'other IP unaffected' );
+		$this->assertNull( $this->service->redeem( self::UID, 'x', '8.8.8.8' ), 'another IP does not reset the account' );
+		$this->assertNotNull( $this->service->redeem( 43, 'x', '9.9.9.9' ), 'another account on the same IP is unaffected' );
+		$this->assertSame( array( 'u' . self::UID, 'u43' ), array_keys( $this->service->hits ) );
+	}
+
+	public function test_redeem_without_an_account_falls_back_to_the_ip(): void {
+		$this->assertSame( 'invalid', $this->service->redeem( 0, 'x', '9.9.9.9' )['status'] );
+		$this->assertSame( 'invalid', $this->service->redeem( 0, 'x', '' )['status'], 'no account, no IP: not limited' );
+		$this->assertSame( array( '9.9.9.9' => 1 ), $this->service->hits );
 	}
 
 	public function test_claim_is_idempotent(): void {
@@ -546,7 +578,7 @@ class Claim_ServiceTest extends TestCase {
 		$first  = $this->service->claim( self::UID );
 		$second = $this->service->claim( self::UID );
 
-		$this->assertSame( 2, $first['orders'] );
+		$this->assertSame( 3, $first['orders'] );
 		$this->assertSame( 2, $first['earned'] );
 		$this->assertSame( 300.0, $first['amount'] );
 		$this->assertSame( 0, $second['orders'], 'linked orders are no longer guest orders' );
@@ -615,7 +647,7 @@ class Claim_ServiceTest extends TestCase {
 		$this->assertSame(
 			array(
 				'status' => 'ok',
-				'orders' => 2,
+				'orders' => 3,
 				'earned' => 2,
 				'amount' => 300.0,
 			),
@@ -647,11 +679,14 @@ class Claim_ServiceTest extends TestCase {
 	}
 
 	public function test_controller_answers_429_when_rate_limited(): void {
-		$this->service->hits['127.0.0.1'] = Claim_Service::RATE_MAX;
+		$this->service->hits[ 'u' . self::UID ] = Claim_Service::RATE_MAX;
 
 		$response = $this->controller( self::UID )->claim( new Claim_Test_Request( array( 'token' => 'x' ) ) );
 
 		$this->assertInstanceOf( WP_Error::class, $response );
 		$this->assertSame( 429, $response->data['status'] );
+
+		$other = $this->controller( 43 )->claim( new Claim_Test_Request( array( 'token' => 'x' ) ) );
+		$this->assertSame( 400, $other->data['status'], 'another account from the same IP is not limited' );
 	}
 }
