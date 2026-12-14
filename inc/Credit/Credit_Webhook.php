@@ -104,7 +104,11 @@ class Credit_Webhook {
 	 * Pure — unit tested; the shape is the cross-repo contract (plan
 	 * rewards-credit-accounts-only-claim-2026-12-02).
 	 *
-	 * @param array  $claim     { user_id, email, first_name, claim_url, expires_at, order_count, estimated_amount, currency, token_id }.
+	 * `pending_order_count` / `pending_amount` (additive, 2026-12-14): the part
+	 * of order_count / estimated_amount still in transit — earned when those
+	 * orders reach the earn status, not on the claim. Absent → 0.
+	 *
+	 * @param array  $claim     { user_id, email, first_name, claim_url, expires_at, order_count, estimated_amount, pending_order_count?, pending_amount?, currency, token_id }.
 	 * @param string $store_id  Store id.
 	 * @param string $store_url Store URL.
 	 * @param string $timestamp UTC "Y-m-d H:i:s".
@@ -117,15 +121,17 @@ class Credit_Webhook {
 			'store_url' => $store_url,
 			'timestamp' => $timestamp,
 			'claim'     => array(
-				'user_id'          => (int) $claim['user_id'],
-				'email'            => (string) $claim['email'],
-				'first_name'       => (string) $claim['first_name'],
-				'claim_url'        => (string) $claim['claim_url'],
-				'expires_at'       => (string) $claim['expires_at'],
-				'order_count'      => (int) $claim['order_count'],
-				'estimated_amount' => (string) $claim['estimated_amount'],
-				'currency'         => (string) $claim['currency'],
-				'token_id'         => (string) $claim['token_id'],
+				'user_id'             => (int) $claim['user_id'],
+				'email'               => (string) $claim['email'],
+				'first_name'          => (string) $claim['first_name'],
+				'claim_url'           => (string) $claim['claim_url'],
+				'expires_at'          => (string) $claim['expires_at'],
+				'order_count'         => (int) $claim['order_count'],
+				'estimated_amount'    => (string) $claim['estimated_amount'],
+				'pending_order_count' => (int) ( $claim['pending_order_count'] ?? 0 ),
+				'pending_amount'      => (string) ( $claim['pending_amount'] ?? '0' ),
+				'currency'            => (string) $claim['currency'],
+				'token_id'            => (string) $claim['token_id'],
 			),
 		);
 	}

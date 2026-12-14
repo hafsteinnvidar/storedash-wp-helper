@@ -237,15 +237,19 @@ class Claim_Service {
 
 		$token = $this->issue_token( $user_id, $email );
 		$claim = array(
-			'user_id'          => $user_id,
-			'email'            => $email,
-			'first_name'       => $this->first_name( $user, $estimate['orders'] ),
-			'claim_url'        => $this->claim_url( $token['raw'] ),
-			'expires_at'       => gmdate( 'Y-m-d\TH:i:s\Z', $token['expires'] ),
-			'order_count'      => $estimate['order_count'],
-			'estimated_amount' => Money::to_decimal_string( $estimate['amount'], wc_get_price_decimals() ),
-			'currency'         => $this->currency(),
-			'token_id'         => substr( $token['hash'], 0, 12 ),
+			'user_id'             => $user_id,
+			'email'               => $email,
+			'first_name'          => $this->first_name( $user, $estimate['orders'] ),
+			'claim_url'           => $this->claim_url( $token['raw'] ),
+			'expires_at'          => gmdate( 'Y-m-d\TH:i:s\Z', $token['expires'] ),
+			'order_count'         => $estimate['order_count'],
+			'estimated_amount'    => Money::to_decimal_string( $estimate['amount'], wc_get_price_decimals() ),
+			// The in-transit part of the above: earned when those orders reach
+			// the earn status, not on the claim (the email says so).
+			'pending_order_count' => $estimate['pending_order_count'],
+			'pending_amount'      => Money::to_decimal_string( $estimate['pending_amount'], wc_get_price_decimals() ),
+			'currency'            => $this->currency(),
+			'token_id'            => substr( $token['hash'], 0, 12 ),
 		);
 
 		$this->send_webhook( $claim );
@@ -352,14 +356,20 @@ class Claim_Service {
 	 * before it earns. Pass that account so rules gated on the customer (role,
 	 * first order) match the same way in both.
 	 *
+	 * `pending_order_count` / `pending_amount` are the in-transit share of
+	 * `order_count` / `amount` (what arrives later, not on the claim).
+	 *
 	 * @param string $email   Customer key.
 	 * @param int    $user_id Account the orders would be linked to (0 = score them as guest orders).
-	 * @return array { order_count: int, amount: float, orders: \WC_Order[] }
+	 * @return array { order_count: int, amount: float, pending_order_count: int, pending_amount: float, orders: \WC_Order[] }
 	 */
 	public function estimate( string $email, int $user_id = 0 ): array {
-		$settings = Settings::get();
-		$orders   = array();
-		$amount   = 0.0;
+		$settings      = Settings::get();
+		$earn_statuses = self::earn_statuses( $settings );
+		$orders        = array();
+		$amount        = 0.0;
+		$pending_count = 0;
+		$pending       = 0.0;
 		foreach ( $this->eligible_orders( $email ) as $order ) {
 			$calc = $this->earn->calculate( $order, $settings, $user_id );
 			if ( null === $calc ) {
@@ -367,11 +377,18 @@ class Claim_Service {
 			}
 			$orders[] = $order;
 			$amount  += (float) $calc['amount'];
+			// Same split as claim(): not at the earn status = earned later.
+			if ( ! in_array( $order->get_status(), $earn_statuses, true ) ) {
+				++$pending_count;
+				$pending += (float) $calc['amount'];
+			}
 		}
 		return array(
-			'order_count' => count( $orders ),
-			'amount'      => round( $amount, 4 ),
-			'orders'      => $orders,
+			'order_count'         => count( $orders ),
+			'amount'              => round( $amount, 4 ),
+			'pending_order_count' => $pending_count,
+			'pending_amount'      => round( $pending, 4 ),
+			'orders'              => $orders,
 		);
 	}
 

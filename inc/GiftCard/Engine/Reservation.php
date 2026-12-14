@@ -7,7 +7,10 @@
  *   fee lines are spent from the cards in ONE locked transaction. If any card
  *   no longer covers its fee, nothing is spent, the card fee lines are removed
  *   from the order (so the unpaid order cannot be paid at the discounted
- *   total later) and checkout fails with a notice.
+ *   total later) and checkout fails with a notice. Mixed orders end the same
+ *   both ways: credit failing first (`storedash_credit_checkout_reserve_failed`)
+ *   takes the card lines off; a card failing fires
+ *   `storedash_gift_card_checkout_reserve_failed` so credit is released + removed.
  * - A retried checkout on the same order re-syncs: what the order holds per
  *   card is compared with its fee lines; differences are released and re-spent
  *   (`spend:{order}:{card}:{n}` / `release:{order}:{card}:{n}`). Classic
@@ -82,6 +85,7 @@ class Reservation {
 		add_action( 'woocommerce_store_api_checkout_order_processed', array( $this, 'on_store_api_order_processed' ), 10, 1 );
 		add_action( 'woocommerce_order_status_changed', array( $this, 'on_status_changed' ), 10, 4 );
 		add_action( 'storedash_payment_fees_adjusted', array( $this, 'on_fees_adjusted' ), 10, 1 );
+		add_action( 'storedash_credit_checkout_reserve_failed', array( $this, 'on_credit_checkout_failed' ), 10, 1 );
 		// Permanent delete only: HPOS + CPT data stores, and wp_delete_post() on a
 		// CPT order (Posts screen). Before WC_Post_Data removes the items (10).
 		add_action( 'woocommerce_before_delete_order', array( $this, 'on_before_delete_order' ), 5, 2 );
@@ -168,6 +172,34 @@ class Reservation {
 	public function on_store_api_order_processed( $order ): void {
 		if ( $order instanceof \WC_Order ) {
 			$this->sync( $order, true, true );
+		}
+	}
+
+	/**
+	 * Rewards credit failed checkout before this module's order-processed
+	 * listener ran (Spend_Handler, registered first, throws and stops the
+	 * action). Take every gift card line off and give back anything the order
+	 * still holds, so the pending order is left at full price with no discount
+	 * whose money is not held. The cart keeps the card; the next try re-applies it.
+	 *
+	 * @param mixed $order Order.
+	 */
+	public function on_credit_checkout_failed( $order ): void {
+		if ( ! $order instanceof \WC_Order || $order instanceof \WC_Order_Refund ) {
+			return;
+		}
+		try {
+			if ( ! empty( self::fees_on_order( $order ) ) ) {
+				if ( ! empty( $order->get_meta( self::META_APPLIED, true ) ) ) {
+					$order->update_meta_data( self::META_APPLIED, array() );
+				}
+				$order->add_order_note( __( 'Rewards credit could not be reserved, so checkout failed and the gift card was removed from this order.', 'storedash' ) );
+				$this->strip_card_fees( $order );
+			}
+			$this->release_all( $order );
+		} catch ( \Throwable $e ) {
+			// Never replace the credit error the shopper is about to see.
+			\StoreDash_Helpers::log_message( 'Gift card removal after a rewards credit failure failed: ' . $e->getMessage(), 'error', array( 'order_id' => $order->get_id() ) );
 		}
 	}
 
@@ -327,6 +359,7 @@ class Reservation {
 			$this->strip_card_fees( $order, array_keys( $plan['spend'] ) );
 
 			if ( $checkout ) {
+				$this->checkout_reserve_failed( $order );
 				$message = __( 'Your gift card balance has changed. Please re-enter your gift card and try again.', 'storedash' );
 				if ( $store_api && class_exists( '\Automattic\WooCommerce\StoreApi\Exceptions\RouteException' ) ) {
 					throw new \Automattic\WooCommerce\StoreApi\Exceptions\RouteException( 'storedash_gift_card_insufficient', esc_html( $message ), 400 );
@@ -368,6 +401,20 @@ class Reservation {
 
 		foreach ( $result as $move ) {
 			Gift_Card_Webhook::send( 'spent', $move['card'], $move['row'] );
+		}
+	}
+
+	/**
+	 * Checkout is about to fail on a gift card: Rewards credit (reserved earlier
+	 * on the same action) gives back what it holds and takes its line off
+	 * (`Spend_Handler::on_gift_card_checkout_failed`), so the pending order
+	 * keeps no discount at all.
+	 *
+	 * @param \WC_Order $order Order.
+	 */
+	protected function checkout_reserve_failed( \WC_Order $order ): void {
+		if ( function_exists( 'do_action' ) ) {
+			do_action( 'storedash_gift_card_checkout_reserve_failed', $order );
 		}
 	}
 

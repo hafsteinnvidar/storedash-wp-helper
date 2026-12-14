@@ -343,15 +343,17 @@ class Claim_ServiceTest extends TestCase {
 		$hash = hash( 'sha256', $raw );
 		$this->assertSame(
 			array(
-				'user_id'          => self::UID,
-				'email'            => 'anna@example.com',
-				'first_name'       => 'Anna',
-				'claim_url'        => 'https://shop.example/my-account/?credit_claim_token=' . $raw,
-				'expires_at'       => '2026-12-09T15:00:00Z',
-				'order_count'      => 3,
-				'estimated_amount' => '800.00',
-				'currency'         => 'ISK',
-				'token_id'         => substr( $hash, 0, 12 ),
+				'user_id'             => self::UID,
+				'email'               => 'anna@example.com',
+				'first_name'          => 'Anna',
+				'claim_url'           => 'https://shop.example/my-account/?credit_claim_token=' . $raw,
+				'expires_at'          => '2026-12-09T15:00:00Z',
+				'order_count'         => 3,
+				'estimated_amount'    => '800.00',
+				'pending_order_count' => 1,
+				'pending_amount'      => '500.00',
+				'currency'            => 'ISK',
+				'token_id'            => substr( $hash, 0, 12 ),
 			),
 			$claim
 		);
@@ -368,15 +370,17 @@ class Claim_ServiceTest extends TestCase {
 	public function test_claim_webhook_body_matches_the_contract_exactly(): void {
 		$payload = Credit_Webhook::claim_payload(
 			array(
-				'user_id'          => '42',
-				'email'            => 'a@b.is',
-				'first_name'       => 'Anna',
-				'claim_url'        => 'https://x/my-account/?credit_claim_token=t',
-				'expires_at'       => '2026-12-09T15:00:00Z',
-				'order_count'      => '3',
-				'estimated_amount' => '1250.00',
-				'currency'         => 'ISK',
-				'token_id'         => 'abcdef012345',
+				'user_id'             => '42',
+				'email'               => 'a@b.is',
+				'first_name'          => 'Anna',
+				'claim_url'           => 'https://x/my-account/?credit_claim_token=t',
+				'expires_at'          => '2026-12-09T15:00:00Z',
+				'order_count'         => '3',
+				'estimated_amount'    => '1250.00',
+				'pending_order_count' => '1',
+				'pending_amount'      => '400.00',
+				'currency'            => 'ISK',
+				'token_id'            => 'abcdef012345',
 			),
 			'123',
 			'https://x',
@@ -384,7 +388,7 @@ class Claim_ServiceTest extends TestCase {
 		);
 
 		$this->assertSame(
-			'{"action":"credit.claim_requested","store_id":"123","store_url":"https:\/\/x","timestamp":"2026-12-02 15:00:00","claim":{"user_id":42,"email":"a@b.is","first_name":"Anna","claim_url":"https:\/\/x\/my-account\/?credit_claim_token=t","expires_at":"2026-12-09T15:00:00Z","order_count":3,"estimated_amount":"1250.00","currency":"ISK","token_id":"abcdef012345"}}',
+			'{"action":"credit.claim_requested","store_id":"123","store_url":"https:\/\/x","timestamp":"2026-12-02 15:00:00","claim":{"user_id":42,"email":"a@b.is","first_name":"Anna","claim_url":"https:\/\/x\/my-account\/?credit_claim_token=t","expires_at":"2026-12-09T15:00:00Z","order_count":3,"estimated_amount":"1250.00","pending_order_count":1,"pending_amount":"400.00","currency":"ISK","token_id":"abcdef012345"}}',
 			json_encode( $payload )
 		);
 		$this->assertArrayNotHasKey( 'row', $payload );

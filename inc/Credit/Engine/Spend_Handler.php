@@ -131,6 +131,7 @@ class Spend_Handler {
 			array( 'action', 'woocommerce_before_delete_order', array( $this, 'on_before_delete_order' ), 5, 2 ),
 			array( 'action', 'before_delete_post', array( $this, 'on_before_delete_post' ), 5, 1 ),
 			array( 'action', 'storedash_credit_fee_adjusted', array( $this, 'on_fees_adjusted' ), 10, 1 ),
+			array( 'action', 'storedash_gift_card_checkout_reserve_failed', array( $this, 'on_gift_card_checkout_failed' ), 10, 1 ),
 			array( 'action', 'woocommerce_cart_emptied', array( Credit_Request::class, 'clear' ), 10, 0 ),
 		);
 	}
@@ -480,6 +481,9 @@ class Spend_Handler {
 				$note .= ' ' . __( 'The rewards credit was removed from this order.', 'storedash' );
 			}
 			$order->add_order_note( $note );
+			if ( $checkout ) {
+				$this->checkout_reserve_failed( $order );
+			}
 
 			if ( $store_api && class_exists( '\Automattic\WooCommerce\StoreApi\Exceptions\RouteException' ) ) {
 				throw new \Automattic\WooCommerce\StoreApi\Exceptions\RouteException( 'storedash_credit_insufficient', esc_html( $message ), 400 );
@@ -534,6 +538,56 @@ class Spend_Handler {
 		} catch ( \Throwable $e ) {
 			\StoreDash_Helpers::log_message( 'Rewards credit fee strip failed: ' . $e->getMessage(), 'error', array( 'order_id' => $order->get_id() ) );
 			return false;
+		}
+	}
+
+	/**
+	 * Checkout is about to fail on the credit. The throw stops the
+	 * order-processed action, so the gift card listener on it
+	 * (`Reservation::sync`, registered later) never reserves its lines: let it
+	 * take them off now (`Reservation::on_credit_checkout_failed`).
+	 *
+	 * @param \WC_Order $order Order.
+	 */
+	protected function checkout_reserve_failed( \WC_Order $order ): void {
+		if ( function_exists( 'do_action' ) ) {
+			do_action( 'storedash_credit_checkout_reserve_failed', $order );
+		}
+	}
+
+	/**
+	 * A gift card could not be reserved at checkout, after this handler already
+	 * held the credit on the same action. Give the credit back (`release()`:
+	 * `release:{id}[:n]`, `_storedash_credit_released` = 1, so a retry on the
+	 * same order spends `spend:{id}:{n+1}`) and take the credit line off, so the
+	 * pending order is left at full price with nothing held. The shopper sees
+	 * the gift card's message. Never throws.
+	 *
+	 * @param mixed $order Order.
+	 */
+	public function on_gift_card_checkout_failed( $order ): void {
+		if ( ! $order instanceof \WC_Order || $order instanceof \WC_Order_Refund ) {
+			return;
+		}
+		try {
+			$held = '' !== (string) $order->get_meta( self::META_SPEND_ID, true ) && '1' !== (string) $order->get_meta( self::META_RELEASED, true );
+			if ( ! $held && self::fee_amount_on_order( $order ) <= 0 ) {
+				return; // No credit on this order.
+			}
+			if ( $held ) {
+				$this->release( $order );
+				if ( '1' !== (string) $order->get_meta( self::META_RELEASED, true ) ) {
+					// Still held (ledger error): keep the line it pays for; cancel releases it.
+					\StoreDash_Helpers::log_message( 'Rewards credit release after a gift card failure failed', 'error', array( 'order_id' => $order->get_id() ) );
+					return;
+				}
+			}
+			if ( $this->strip_credit_fee( $order ) ) {
+				$order->add_order_note( __( 'Gift card could not be reserved, so checkout failed and the rewards credit was removed from this order.', 'storedash' ) );
+			}
+		} catch ( \Throwable $e ) {
+			// Never replace the gift card error the shopper is about to see.
+			\StoreDash_Helpers::log_message( 'Rewards credit removal after a gift card failure failed: ' . $e->getMessage(), 'error', array( 'order_id' => $order->get_id() ) );
 		}
 	}
 
