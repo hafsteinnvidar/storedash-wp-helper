@@ -4,7 +4,8 @@
  *
  * Every route requires `manage_woocommerce` (consumer-key auth via
  * StoreDash_Auth_Handler). There is no public route: shoppers apply codes
- * through the Store API extension, which is rate limited.
+ * through the Store API extension, and check a balance through their
+ * storefront's server (`/gift-cards/lookup`). Both are rate limited.
  *
  * @package StoreDash\GiftCard
  * @since   1.24.0
@@ -19,6 +20,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 use StoreDash\Core\Base_Permissions;
 use StoreDash\GiftCard\Controllers\Gift_Card_Action_Controller;
 use StoreDash\GiftCard\Controllers\Gift_Card_Feed_Controller;
+use StoreDash\GiftCard\Controllers\Gift_Card_Lookup_Controller;
 use StoreDash\GiftCard\Controllers\Gift_Card_Sync_Controller;
 use WP_REST_Server;
 
@@ -53,7 +55,7 @@ class Route_Registry {
 	/**
 	 * Controller factory.
 	 *
-	 * @param string $name sync|feed|action.
+	 * @param string $name sync|feed|lookup|action.
 	 * @return object
 	 */
 	protected function controller( string $name ) {
@@ -64,6 +66,9 @@ class Route_Registry {
 					break;
 				case 'feed':
 					$this->controllers[ $name ] = new Gift_Card_Feed_Controller();
+					break;
+				case 'lookup':
+					$this->controllers[ $name ] = new Gift_Card_Lookup_Controller();
 					break;
 				default:
 					$this->controllers[ $name ] = new Gift_Card_Action_Controller();
@@ -108,6 +113,7 @@ class Route_Registry {
 			array( '/gift-cards/sync', WP_REST_Server::CREATABLE, 'sync', 'sync', array() ),
 			array( '/gift-cards', WP_REST_Server::READABLE, 'feed', 'cards', $paging ),
 			array( '/gift-cards/ledger', WP_REST_Server::READABLE, 'feed', 'ledger', $paging ),
+			array( '/gift-cards/lookup', WP_REST_Server::CREATABLE, 'lookup', 'lookup', array() ),
 			array( '/gift-cards/issue', WP_REST_Server::CREATABLE, 'action', 'issue', array() ),
 			array( '/gift-cards/(?P<id>\d+)', WP_REST_Server::READABLE, 'feed', 'get', $id_arg ),
 			array( '/gift-cards/(?P<id>\d+)/adjust', WP_REST_Server::CREATABLE, 'action', 'adjust', $id_arg ),

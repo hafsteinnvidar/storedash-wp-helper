@@ -80,10 +80,18 @@ class Rate_Limiter {
 			}
 		}
 		$ip = class_exists( '\WC_Geolocation' ) ? (string) \WC_Geolocation::get_ip_address() : '';
-		if ( '' !== $ip ) {
-			$keys['ip'] = 'storedash_gc_rl_i_' . md5( $ip );
-		}
-		return $keys;
+		return $keys + $this->keys_for_ip( $ip );
+	}
+
+	/**
+	 * Counter key for a known IP. One counter per shopper across checkout and
+	 * the balance check, so the second is no way around the first.
+	 *
+	 * @param string $ip IP address, '' when unknown.
+	 * @return array { ip?: string }
+	 */
+	public function keys_for_ip( string $ip ): array {
+		return '' === $ip ? array() : array( 'ip' => 'storedash_gc_rl_i_' . md5( $ip ) );
 	}
 
 	/**

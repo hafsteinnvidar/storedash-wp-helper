@@ -45,6 +45,7 @@ require_once $storedash_gc_root . 'GiftCard/Code.php';
 require_once $storedash_gc_root . 'GiftCard/Serializer.php';
 require_once $storedash_gc_root . 'GiftCard/Card_Ledger.php';
 require_once $storedash_gc_root . 'GiftCard/Gift_Card_Webhook.php';
+require_once $storedash_gc_root . 'GiftCard/Wallet_Link.php';
 require_once $storedash_gc_root . 'GiftCard/Product/Gift_Card_Product.php';
 require_once $storedash_gc_root . 'GiftCard/Product/Recipient_Fields.php';
 require_once $storedash_gc_root . 'GiftCard/Engine/Fee_Allocator.php';

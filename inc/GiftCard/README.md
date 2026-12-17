@@ -15,6 +15,8 @@ Contracts: woo-dash `docs/plans/2026-10-05-gift-cards-contracts.md` (frozen for 
 | `Card_Ledger.php` | `{prefix}storedash_gift_cards` + `{prefix}storedash_gift_card_ledger`. Locked, idempotent moves. |
 | `Serializer.php` | Contract-C `GiftCard` / `LedgerRow`. |
 | `Gift_Card_Webhook.php` | Signed `giftcard.*` events → `resolve_webhook_url('storedash_gift_card_webhook_url', …)`. |
+| `Controllers/Gift_Card_Lookup_Controller.php` | `POST /gift-cards/lookup { code }` → `{ balance, currency, last4, apple_wallet_url }` for a storefront's "check your gift card" page. Called by the storefront SERVER (consumer key) with the shopper's IP in `X-StoreDash-Client-IP`; shares the checkout's per-IP counter. Empty card → balance 0; unknown / disabled → the same generic error as checkout. |
+| `Wallet_Link.php` | Signed call to woo-dash `POST /api/wallet/apple/gift-card` for the "Add to Apple Wallet" link (valid one day). Any failure → no link, balance still shown. Option `storedash_gift_card_wallet_url` overrides the address, empty turns it off. |
 | `Product/Gift_Card_Product.php` | `_storedash_gift_card` flag, virtual + tax-free enforcement (save + getter filters). WC coupons apply (see Invariants). |
 | `Product/Recipient_Fields.php` | Recipient email/name, sender, message, send date → cart item → `_storedash_gc_*` order item meta. |
 | `Engine/Issuer.php` | Mint on paid status, one card per unit, `issue:{order_item_id}:{unit}`. A `processing` order with no paid date (Cash on Delivery) mints when it is completed. |
