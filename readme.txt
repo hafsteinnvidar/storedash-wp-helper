@@ -6,7 +6,7 @@ Tested up to: 7.1
 Requires PHP: 7.4
 WC requires at least: 6.0.0
 WC tested up to: 10.9
-Stable tag: 1.39.0
+Stable tag: 1.40.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -142,6 +142,16 @@ Your use of these services is subject to the Storedash Terms of Service
 (https://storedash.app/privacy).
 
 == Changelog ==
+
+= 1.40.0 =
+* New: Custom storefronts can now have a page where customers type in their gift card code, see how much is left and add the card to Apple Wallet. Wrong codes are limited the same way as at checkout.
+* Improved: When a new customer claims credit for past orders, orders that are still on their way are included too. That credit arrives when the order is completed.
+* Improved: A credit rule with a start and end date now looks at when the order was placed, not when it was completed.
+* Fixed: If store credit or a gift card cannot be used at checkout, its discount is now always taken off the order.
+* Fixed: Paying again for a failed order now holds the store credit before the payment is taken.
+* Fixed: Deleting an unpaid order gives the store credit it held back to the customer.
+* Fixed: Orders paid partly with store credit now earn the right amount when they also include gift cards, sale items or shipping.
+* Fixed: A guest cart no longer shows up as abandoned after the customer logs in.
 
 = 1.39.0 =
 * New: Free gift promotions. Set them up in Storedash: when a customer buys a number of items or spends a set amount (on the whole store, or on chosen products, categories, tags or brands), a free gift is added to their cart automatically.
