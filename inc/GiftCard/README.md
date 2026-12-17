@@ -32,7 +32,7 @@ Contracts: woo-dash `docs/plans/2026-10-05-gift-cards-contracts.md` (frozen for 
 
 ## Invariants
 
-- Raw code exists only at mint (in memory), in `code_enc` (encrypted), in the webhook `delivery` block and in emails. Never logged, never in order meta, never in REST responses.
+- Raw code exists only at mint (in memory), in `code_enc` (encrypted), in the webhook `delivery` block and in emails. Never logged, never in order meta, never in REST responses — except `POST /gift-cards/{id}/code` (1.41.0), staff only, for writing it on a paper card; Storedash logs who asked and does not store it.
 - Card balance changes only inside a transaction that locks the card row (`SELECT … FOR UPDATE`) and writes its ledger row; `balance_after` on every row.
 - Idempotency keys (UNIQUE `idem_key`): `issue:{order_item_id}:{unit}`, `issue:manual:{key}`, `spend:{order}:{card}:{n}`, `release:{order}:{card}:{n}`, `refund:{refund_id}:{card}`, `refund:order-{order}:{card}:{n}` (order marked Refunded; n = spend count; older rows without `:n` count as n = 1), `refund_purchase:{refund_id}:{card}`, `refund_purchase:order-{order}:{card}` (0-total order marked Refunded by hand), `adjust:{key}`, `disable|enable:{card}:{n}`. Cards also UNIQUE on `(order_item_id, unit_index)`.
 - What an order holds per card = spent − released − refunded (`Card_Ledger::summarize_order_rows`).

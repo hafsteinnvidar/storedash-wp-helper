@@ -6,7 +6,7 @@ Tested up to: 7.1
 Requires PHP: 7.4
 WC requires at least: 6.0.0
 WC tested up to: 10.9
-Stable tag: 1.40.0
+Stable tag: 1.41.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -142,6 +142,9 @@ Your use of these services is subject to the Storedash Terms of Service
 (https://storedash.app/privacy).
 
 == Changelog ==
+
+= 1.41.0 =
+* New: Staff can see the full code of a gift card in Storedash, to write it on a paper card. Storedash keeps a record of who looked and when.
 
 = 1.40.0 =
 * New: Custom storefronts can now have a page where customers type in their gift card code, see how much is left and add the card to Apple Wallet. Wrong codes are limited the same way as at checkout.

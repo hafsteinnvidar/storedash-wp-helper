@@ -120,6 +120,7 @@ class Route_Registry {
 			array( '/gift-cards/(?P<id>\d+)/disable', WP_REST_Server::CREATABLE, 'action', 'disable', $id_arg ),
 			array( '/gift-cards/(?P<id>\d+)/enable', WP_REST_Server::CREATABLE, 'action', 'enable', $id_arg ),
 			array( '/gift-cards/(?P<id>\d+)/resend', WP_REST_Server::CREATABLE, 'action', 'resend', $id_arg ),
+			array( '/gift-cards/(?P<id>\d+)/code', WP_REST_Server::CREATABLE, 'action', 'code', $id_arg ),
 		);
 
 		foreach ( $routes as list( $route, $methods, $controller, $method, $args ) ) {

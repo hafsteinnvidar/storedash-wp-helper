@@ -1,6 +1,6 @@
 <?php
 /**
- * Write routes (contract C): issue, adjust, disable, enable, resend.
+ * Write routes (contract C): issue, adjust, disable, enable, resend, code.
  *
  * @package StoreDash\GiftCard\Controllers
  * @since   1.24.0
@@ -210,6 +210,28 @@ class Gift_Card_Action_Controller extends Abstract_Gift_Card_Controller {
 		}
 
 		return rest_ensure_response( array( 'queued' => true ) );
+	}
+
+	/**
+	 * `POST /gift-cards/{id}/code` — the full code, for staff who write it on a
+	 * paper card. The only REST answer that carries one. POST, so it is never
+	 * cached; Storedash checks who may ask and logs who did.
+	 *
+	 * @since 1.41.0
+	 *
+	 * @param WP_REST_Request $request Request.
+	 * @return \WP_REST_Response|\WP_Error
+	 */
+	public function code( WP_REST_Request $request ) {
+		$card = $this->card_from_request( $request );
+		if ( is_wp_error( $card ) ) {
+			return $card;
+		}
+		$code = ! empty( $card->code_enc ) ? Code::decrypt( (string) $card->code_enc ) : '';
+		if ( '' === $code ) {
+			return $this->error( 'storedash_gift_card_code_unavailable', 'The gift card code cannot be recovered on this store (WordPress salts changed?)', 409 );
+		}
+		return rest_ensure_response( array( 'code' => Code::format( $code ) ) );
 	}
 
 	/**
