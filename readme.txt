@@ -6,7 +6,7 @@ Tested up to: 7.1
 Requires PHP: 7.4
 WC requires at least: 6.0.0
 WC tested up to: 10.9
-Stable tag: 1.41.0
+Stable tag: 1.42.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -142,6 +142,18 @@ Your use of these services is subject to the Storedash Terms of Service
 (https://storedash.app/privacy).
 
 == Changelog ==
+
+= 1.42.0 =
+* Fixed: Customers can now log in on custom storefronts when their password contains a quote or a backslash.
+* Fixed: When an order is paid with store credit and gift cards, the credit is now used first, and gift cards in the order they were added.
+* Fixed: Store credit and gift cards used on the first order of a subscription no longer give a discount on every renewal.
+* Fixed: Removing or lowering the store credit on an order now gives that credit back to the customer.
+* Fixed: Store credit earned on an order is now taken back when the order fails, and refunds take back the right amount in more cases.
+* Fixed: Claiming credit for past orders can now be tried again with the same link if something goes wrong.
+* Fixed: "Place order" now waits until the customer's store credit choice is saved.
+* Fixed: The Smart Coupons balance in Storedash now follows the coupon's expiry time and usage limit.
+* Improved: Store credit texts at checkout are now also in Icelandic.
+* Improved: Deleting a refund that changed a customer's store credit now adds a note to the order, because the credit is not corrected automatically.
 
 = 1.41.0 =
 * New: Staff can see the full code of a gift card in Storedash, to write it on a paper card. Storedash keeps a record of who looked and when.
