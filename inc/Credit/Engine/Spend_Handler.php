@@ -26,6 +26,7 @@ use StoreDash\Credit\Ledger;
 use StoreDash\Credit\Money;
 use StoreDash\Credit\Payment_Fee_Pass;
 use StoreDash\Credit\Settings;
+use StoreDash\GiftCard\Engine\Reservation;
 
 /**
  * Spend flow.
@@ -117,6 +118,9 @@ class Spend_Handler {
 	 * nothing held): HPOS + CPT data stores, and wp_delete_post() on a CPT
 	 * order. Priority 5 = before WC_Post_Data removes the items (10).
 	 *
+	 * Merchant edits of the credit line: wp-admin item delete, wp-admin items
+	 * save / Recalculate, and WC REST order updates (Storedash's order editor).
+	 *
 	 * @return array[]
 	 */
 	public function hooks(): array {
@@ -131,6 +135,10 @@ class Spend_Handler {
 			array( 'action', 'woocommerce_before_delete_order', array( $this, 'on_before_delete_order' ), 5, 2 ),
 			array( 'action', 'before_delete_post', array( $this, 'on_before_delete_post' ), 5, 1 ),
 			array( 'action', 'storedash_credit_fee_adjusted', array( $this, 'on_fees_adjusted' ), 10, 1 ),
+			array( 'action', 'woocommerce_ajax_order_items_removed', array( $this, 'on_ajax_items_removed' ), 10, 4 ),
+			array( 'action', 'woocommerce_saved_order_items', array( $this, 'on_saved_order_items' ), 10, 1 ),
+			array( 'action', 'woocommerce_rest_insert_shop_order_object', array( $this, 'on_rest_order_saved' ), 10, 3 ),
+			array( 'filter', 'wc_subscriptions_object_data', array( $this, 'drop_copied_spend_meta' ), 10, 1 ),
 			array( 'action', 'storedash_gift_card_checkout_reserve_failed', array( $this, 'on_gift_card_checkout_failed' ), 10, 1 ),
 			array( 'action', 'woocommerce_cart_emptied', array( Credit_Request::class, 'clear' ), 10, 0 ),
 		);
@@ -168,6 +176,11 @@ class Spend_Handler {
 	 */
 	public function apply_fee( $cart ): void {
 		if ( is_admin() && ! defined( 'DOING_AJAX' ) ) {
+			return;
+		}
+		// WooCommerce Subscriptions' per-schedule clone: its fees are charged on
+		// every renewal, but the credit is spent once, on the first order.
+		if ( ! empty( $cart->recurring_cart_key ) ) {
 			return;
 		}
 		if ( $this->is_processing ) {
@@ -316,14 +329,16 @@ class Spend_Handler {
 	}
 
 	/**
-	 * Zero-total carts paid entirely with credit need no gateway.
+	 * Zero-total carts paid entirely with credit need no gateway. With a
+	 * subscription in the cart WooCommerce Subscriptions has already answered
+	 * (priority 10): renewals may still need a saved payment method.
 	 *
 	 * @param bool     $needs_payment WooCommerce's answer.
 	 * @param \WC_Cart $cart          Cart.
 	 * @return bool
 	 */
 	public function cart_needs_payment( $needs_payment, $cart ) {
-		if ( ! $needs_payment ) {
+		if ( ! $needs_payment || ! empty( $cart->recurring_carts ) ) {
 			return $needs_payment;
 		}
 		if ( (float) $cart->get_total( 'edit' ) > 0 ) {
@@ -354,6 +369,49 @@ class Spend_Handler {
 	}
 
 	/**
+	 * WooCommerce Subscriptions copies order meta from the first order to the
+	 * subscription and on to every renewal. The credit / gift card spend belongs
+	 * to the first order alone; copied, a refund of a renewal would give back
+	 * credit that renewal never spent.
+	 *
+	 * @param mixed $data Meta key => value about to be copied.
+	 * @return mixed
+	 */
+	public function drop_copied_spend_meta( $data ) {
+		if ( is_array( $data ) ) {
+			unset(
+				$data[ self::META_APPLIED ],
+				$data[ self::META_SPEND_ID ],
+				$data[ self::META_RELEASED ],
+				$data[ self::META_RELEASED_PARTIAL ],
+				$data[ Reservation::META_APPLIED ]
+			);
+		}
+		return $data;
+	}
+
+	/**
+	 * Whether an order fee line is the Rewards credit line (legacy lines have
+	 * no meta and are matched by name).
+	 *
+	 * @param \WC_Order_Item_Fee $fee Fee item.
+	 * @return bool
+	 */
+	private static function is_credit_fee( $fee ): bool {
+		return '1' === (string) $fee->get_meta( self::FEE_ITEM_META, true ) || self::fee_name() === $fee->get_name();
+	}
+
+	/**
+	 * Whether the order holds spent credit that has not been (fully) released.
+	 *
+	 * @param \WC_Order $order Order.
+	 * @return bool
+	 */
+	private static function is_held( \WC_Order $order ): bool {
+		return '' !== (string) $order->get_meta( self::META_SPEND_ID, true ) && '1' !== (string) $order->get_meta( self::META_RELEASED, true );
+	}
+
+	/**
 	 * Credit amount carried by an order's fee line (positive), 0 when none.
 	 *
 	 * @param \WC_Order $order Order.
@@ -361,7 +419,7 @@ class Spend_Handler {
 	 */
 	public static function fee_amount_on_order( \WC_Order $order ): float {
 		foreach ( $order->get_items( 'fee' ) as $fee ) {
-			if ( '1' === (string) $fee->get_meta( self::FEE_ITEM_META, true ) || self::fee_name() === $fee->get_name() ) {
+			if ( self::is_credit_fee( $fee ) ) {
 				return abs( (float) $fee->get_total() );
 			}
 		}
@@ -418,7 +476,7 @@ class Spend_Handler {
 		if ( $fee <= 0 ) {
 			return;
 		}
-		if ( '' !== (string) $order->get_meta( self::META_SPEND_ID, true ) && '1' !== (string) $order->get_meta( self::META_RELEASED, true ) ) {
+		if ( self::is_held( $order ) ) {
 			return; // Already reserved.
 		}
 		$amount = $fee;
@@ -524,7 +582,7 @@ class Spend_Handler {
 	protected function strip_credit_fee( \WC_Order $order ): bool {
 		try {
 			foreach ( $order->get_items( 'fee' ) as $item_id => $fee ) {
-				if ( '1' === (string) $fee->get_meta( self::FEE_ITEM_META, true ) || self::fee_name() === $fee->get_name() ) {
+				if ( self::is_credit_fee( $fee ) ) {
 					$order->remove_item( $item_id );
 				}
 			}
@@ -570,7 +628,7 @@ class Spend_Handler {
 			return;
 		}
 		try {
-			$held = '' !== (string) $order->get_meta( self::META_SPEND_ID, true ) && '1' !== (string) $order->get_meta( self::META_RELEASED, true );
+			$held = self::is_held( $order );
 			if ( ! $held && self::fee_amount_on_order( $order ) <= 0 ) {
 				return; // No credit on this order.
 			}
@@ -684,8 +742,64 @@ class Spend_Handler {
 	}
 
 	/**
-	 * Recalculate shrank the credit fee line (Payment_Fee_Pass): release the old
-	 * spend and re-reserve the new amount so the ledger matches the fee line.
+	 * wp-admin: order items were deleted (`WC_AJAX::remove_order_item`).
+	 *
+	 * @param mixed $item_id       Last removed item id.
+	 * @param mixed $item          Last removed item.
+	 * @param mixed $changed_stock Stock change result.
+	 * @param mixed $order         Order, reloaded and recalculated.
+	 */
+	public function on_ajax_items_removed( $item_id, $item, $changed_stock, $order ): void {
+		$this->resync_after_merchant_edit( $order );
+	}
+
+	/**
+	 * wp-admin: order items were saved (`wc_save_order_items`; also runs first
+	 * on Recalculate).
+	 *
+	 * @param int $order_id Order id.
+	 */
+	public function on_saved_order_items( $order_id ): void {
+		$this->resync_after_merchant_edit( wc_get_order( $order_id ) );
+	}
+
+	/**
+	 * WC REST order update that sent fee lines (Storedash's order editor
+	 * removes the credit line this way).
+	 *
+	 * @param mixed                   $order    Order, reloaded after the save.
+	 * @param \WP_REST_Request|array $request  Request.
+	 * @param bool                    $creating Whether the order was just created.
+	 */
+	public function on_rest_order_saved( $order, $request, $creating ): void {
+		if ( $creating || ! isset( $request['fee_lines'] ) ) {
+			return;
+		}
+		$this->resync_after_merchant_edit( $order );
+	}
+
+	/**
+	 * A merchant deleted or lowered the credit line: give back what the order no
+	 * longer uses. Payment_Fee_Pass cannot see it (no line left, or already the
+	 * new amount before totals). A raised line is ignored: an edit never takes
+	 * more of the customer's credit. Several of the hooks above can fire for one
+	 * edit; after the first, applied == fee line and nothing more is written.
+	 *
+	 * @param mixed $order Order.
+	 */
+	protected function resync_after_merchant_edit( $order ): void {
+		if ( ! $order instanceof \WC_Order || $order instanceof \WC_Order_Refund || ! self::is_held( $order ) ) {
+			return;
+		}
+		if ( self::fee_amount_on_order( $order ) < (float) $order->get_meta( self::META_APPLIED, true ) - Money::EPSILON ) {
+			$this->on_fees_adjusted( $order );
+		}
+	}
+
+	/**
+	 * The credit fee line shrank (Recalculate via Payment_Fee_Pass, or a merchant
+	 * edit): release the old spend and re-reserve the new amount so the ledger
+	 * matches the fee line.
 	 *
 	 * @param object $order WC_Order (or WC_Order_Refund — ignored).
 	 */
@@ -693,7 +807,7 @@ class Spend_Handler {
 		if ( ! $order instanceof \WC_Order || $order instanceof \WC_Order_Refund || $this->is_resyncing ) {
 			return;
 		}
-		if ( '' === (string) $order->get_meta( self::META_SPEND_ID, true ) || '1' === (string) $order->get_meta( self::META_RELEASED, true ) ) {
+		if ( ! self::is_held( $order ) ) {
 			return; // Nothing held: checkout spends the new amount.
 		}
 		$target = self::fee_amount_on_order( $order );
@@ -712,6 +826,11 @@ class Spend_Handler {
 			$this->release( $order );
 			if ( $target > 0 && '1' === (string) $order->get_meta( self::META_RELEASED, true ) ) {
 				$this->reserve( $order, 'spend:' . $order->get_id() . ':' . ( $this->spend_attempts( $order ) + 1 ) );
+			} elseif ( $target <= 0 && '1' === (string) $order->get_meta( self::META_RELEASED, true ) ) {
+				// No credit pays for this order any more, so none comes off the earn
+				// basis. 0, not deleted: storedash-sync puts a missing key back.
+				$order->update_meta_data( self::META_APPLIED, wc_format_decimal( 0, wc_get_price_decimals() ) );
+				$order->save();
 			}
 		} catch ( \Exception $e ) {
 			\StoreDash_Helpers::log_message( 'Rewards credit re-sync after recalculation failed: ' . $e->getMessage(), 'error', array( 'order_id' => $order->get_id() ) );
@@ -841,7 +960,7 @@ class Spend_Handler {
 	 * @return array|null Ledger result, or null when nothing was released.
 	 */
 	public function release_share( \WC_Order $order, float $amount, string $idem_key ) {
-		if ( '' === (string) $order->get_meta( self::META_SPEND_ID, true ) || '1' === (string) $order->get_meta( self::META_RELEASED, true ) ) {
+		if ( ! self::is_held( $order ) ) {
 			return null;
 		}
 		$amount = round( $amount, 4 );

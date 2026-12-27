@@ -149,8 +149,9 @@ class Classic_Checkout {
 			'storedash-credit-checkout',
 			'storedash_credit_params',
 			array(
-				'apply_url' => \WC_AJAX::get_endpoint( 'storedash_credit_apply' ),
-				'nonce'     => wp_create_nonce( 'storedash' ),
+				'apply_url'  => \WC_AJAX::get_endpoint( 'storedash_credit_apply' ),
+				'nonce'      => wp_create_nonce( 'storedash' ),
+				'error_text' => __( 'Your rewards credit choice could not be saved. Please try again.', 'storedash' ),
 			)
 		);
 	}

@@ -247,6 +247,11 @@ class Redemption {
 		if ( is_admin() && ! defined( 'DOING_AJAX' ) ) {
 			return;
 		}
+		// WooCommerce Subscriptions' per-schedule clone: its fees are charged on
+		// every renewal, but the card is spent once, on the first order.
+		if ( ! empty( $cart->recurring_cart_key ) ) {
+			return;
+		}
 		if ( $this->is_processing ) {
 			return;
 		}

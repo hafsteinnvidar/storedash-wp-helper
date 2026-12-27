@@ -46,8 +46,12 @@ class Claim_Test_Order extends Credit_Test_Order {
 
 /** Earn_Handler that records its ledger webhooks instead of sending them. */
 class Claim_Test_Earn_Handler extends Earn_Handler {
-	public $events = array();
+	public $events         = array();
+	public $throw_on_event = false;
 	protected function send_webhook( string $event, $row ): void {
+		if ( $this->throw_on_event ) {
+			throw new \RuntimeException( 'webhook failed' );
+		}
 		$this->events[] = array( $event, $row->idem_key );
 	}
 }
@@ -65,7 +69,46 @@ class Claim_Test_Service extends Claim_Service {
 	public $user_meta_values = array();
 	public $throw_on_send    = false;
 	public $deferred         = array();
+	public $unfinished       = array();
+	public $on_unfinished_write = null; // Runs in the middle of a claim.
+	public $throw_on_link    = array(); // Order id => 'before_save' | 'after_save'.
 
+	protected function read_unfinished( int $user_id ): array {
+		return $this->unfinished[ $user_id ] ?? array();
+	}
+	protected function write_unfinished( int $user_id, array $order_ids ): void {
+		$this->unfinished[ $user_id ] = $order_ids;
+		if ( $this->on_unfinished_write ) {
+			( $this->on_unfinished_write )();
+		}
+	}
+	protected function load_order( int $order_id ) {
+		foreach ( $this->orders as $order ) {
+			if ( $order->get_id() === $order_id ) {
+				return $order;
+			}
+		}
+		return false;
+	}
+	protected function linked_order_ids( int $user_id ): array {
+		$ids = array();
+		foreach ( $this->orders as $order ) {
+			if ( $user_id === (int) $order->get_customer_id() ) {
+				$ids[] = $order->get_id();
+			}
+		}
+		return $ids;
+	}
+	protected function link_order( \WC_Order $order, $user ): void {
+		$throw = $this->throw_on_link[ $order->get_id() ] ?? '';
+		if ( 'before_save' === $throw ) {
+			throw new \RuntimeException( 'order save failed' );
+		}
+		parent::link_order( $order, $user );
+		if ( 'after_save' === $throw ) {
+			throw new \RuntimeException( 'listener failed' ); // As a woocommerce_update_new_customer_past_order listener would.
+		}
+	}
 	protected function defer( callable $callback ): void {
 		$this->deferred[] = $callback; // The test runs it, as the end of the request would.
 	}

@@ -64,6 +64,13 @@ class Claim_Service {
 	const META_TOKEN = '_storedash_credit_claim';
 
 	/**
+	 * User meta holding the ids of orders a claim started but did not finish
+	 * earning. A linked order is no longer a guest order, so without this list
+	 * a retry could not find it again.
+	 */
+	const META_UNFINISHED = '_storedash_credit_claim_unfinished';
+
+	/**
 	 * Token lifetime (seconds): 7 days.
 	 */
 	const TOKEN_TTL = 604800;
@@ -108,6 +115,7 @@ class Claim_Service {
 	const RESULT_INVALID = 'invalid';
 	const RESULT_EXPIRED = 'expired';
 	const RESULT_USED    = 'used';
+	const RESULT_FAILED  = 'failed';
 
 	/**
 	 * Earn handler (does the actual earning).
@@ -162,7 +170,8 @@ class Claim_Service {
 	 * first and links the order just placed to it right after this hook, so
 	 * here that order still looks like a past guest order. For that source the
 	 * request waits for the end of the PHP request: by then the order belongs
-	 * to the account and the claim email no longer counts it.
+	 * to the account and the claim email no longer counts it. That order also
+	 * earns then: its status hooks already ran while it was a guest order.
 	 *
 	 * @param int   $user_id       New user id.
 	 * @param array $customer_data WooCommerce's new-customer data (`source`).
@@ -172,6 +181,7 @@ class Claim_Service {
 		if ( is_array( $customer_data ) && self::SOURCE_DELAYED_ACCOUNT === ( $customer_data['source'] ?? '' ) ) {
 			$this->defer(
 				function () use ( $user_id ) {
+					$this->earn_linked_orders( (int) $user_id );
 					$this->on_created_customer( $user_id );
 				}
 			);
@@ -186,10 +196,33 @@ class Claim_Service {
 	}
 
 	/**
+	 * Normal earn for the order(s) WooCommerce linked to an account made in this
+	 * same request. Linking changes no status, so an order already at the earn
+	 * status would otherwise never earn. Not a claim: `credit.earned`, the
+	 * enabled-at cut-off applies and `claim_past_orders` does not matter.
+	 *
+	 * Never throws.
+	 *
+	 * @param int $user_id New user id.
+	 */
+	protected function earn_linked_orders( int $user_id ): void {
+		if ( $user_id <= 0 ) {
+			return; // Customer id 0 would match guest orders.
+		}
+		try {
+			foreach ( $this->linked_order_ids( $user_id ) as $order_id ) {
+				$this->earn->on_status( $order_id );
+			}
+		} catch ( \Throwable $e ) {
+			\StoreDash_Helpers::log_message( 'Rewards credit earn after account creation failed: ' . $e->getMessage(), 'error', array( 'user_id' => $user_id ) );
+		}
+	}
+
+	/**
 	 * WooCommerce 11+ verified the account email: claim without a link.
 	 *
 	 * @param int $user_id User id.
-	 * @return array|null { orders, amount } or null when off / nothing claimed.
+	 * @return array|null claim()'s result, or null when off / it could not run.
 	 */
 	public function on_email_verified( $user_id ) {
 		$user_id = (int) $user_id;
@@ -198,11 +231,14 @@ class Claim_Service {
 		}
 		try {
 			$result = $this->claim( $user_id );
-			// A pending link has nothing left to do.
-			$token = $this->read_token( $user_id );
-			if ( $token && empty( $token['used'] ) ) {
-				$token['used'] = $this->now();
-				$this->write_token( $user_id, $token );
+			// A pending link has nothing left to do, unless an order failed: then
+			// it is how the shopper retries.
+			if ( 0 === $result['failed'] ) {
+				$token = $this->read_token( $user_id );
+				if ( $token && empty( $token['used'] ) ) {
+					$token['used'] = $this->now();
+					$this->write_token( $user_id, $token );
+				}
 			}
 			return $result;
 		} catch ( \Throwable $e ) {
@@ -403,14 +439,19 @@ class Claim_Service {
 	 * Safe to repeat: linked orders are no longer guest orders, and the earn is
 	 * idempotent (`_storedash_credit_earned` + `earn:{order_id}`).
 	 *
+	 * The ids of the orders to earn are saved before anything is linked and
+	 * removed as each one is done, so a repeat also finishes orders an earlier
+	 * claim linked but could not earn. One failing order does not stop the rest.
+	 *
 	 * @param int $user_id User id.
-	 * @return array { orders: int (linked), earned: int (earned now), amount: float (earned now) }
+	 * @return array { orders: int (linked now, or by an earlier unfinished claim), earned: int (earned now), amount: float (earned now), failed: int (left for a retry) }
 	 */
 	public function claim( int $user_id ): array {
 		$out  = array(
 			'orders' => 0,
 			'earned' => 0,
 			'amount' => 0.0,
+			'failed' => 0,
 		);
 		$user = $this->get_user( $user_id );
 		if ( ! $user ) {
@@ -418,20 +459,120 @@ class Claim_Service {
 		}
 		$settings      = Settings::get();
 		$earn_statuses = self::earn_statuses( $settings );
-		foreach ( $this->eligible_orders( Ledger::customer_key( (string) $user->user_email ) ) as $order ) {
-			$this->link_order( $order, $user );
-			++$out['orders'];
-			if ( ! in_array( $order->get_status(), $earn_statuses, true ) ) {
-				continue; // In transit: Earn_Handler's status hook earns it later.
+		$email         = Ledger::customer_key( (string) $user->user_email );
+
+		$stored     = $this->read_unfinished( $user_id );
+		$unfinished = $stored;
+		$orders     = array();
+		foreach ( $this->eligible_orders( $email ) as $order ) {
+			$orders[ $order->get_id() ] = $order;
+			if ( in_array( $order->get_status(), $earn_statuses, true ) ) {
+				$unfinished[] = $order->get_id();
 			}
-			$result = $this->earn->maybe_earn( $order, $settings, true );
-			if ( is_array( $result ) && ! empty( $result['row'] ) ) {
-				++$out['earned'];
-				$out['amount'] += (float) $result['row']->amount;
+		}
+		$unfinished = array_values( array_unique( $unfinished ) );
+		if ( $unfinished !== $stored ) {
+			$this->write_unfinished( $user_id, $unfinished );
+		}
+
+		$keep = array();
+		foreach ( array_unique( array_merge( array_keys( $orders ), $unfinished ) ) as $order_id ) {
+			try {
+				$order = $orders[ $order_id ] ?? $this->load_order( $order_id );
+				if ( ! isset( $orders[ $order_id ] ) && ! $this->can_finish( $order, $user_id, $email, $earn_statuses ) ) {
+					continue;
+				}
+				if ( 0 === (int) $order->get_customer_id() ) {
+					$order = $this->link_for_claim( $order, $user );
+				}
+				++$out['orders'];
+				if ( ! in_array( $order->get_status(), $earn_statuses, true ) ) {
+					continue; // In transit: Earn_Handler's status hook earns it later.
+				}
+				$result = $this->earn->maybe_earn( $order, $settings, true );
+				if ( is_array( $result ) && ! empty( $result['row'] ) ) {
+					++$out['earned'];
+					$out['amount'] += (float) $result['row']->amount;
+				} elseif ( '' === (string) $order->get_meta( Earn_Handler::META_EARNED, true ) && null !== $this->earn->calculate( $order, $settings ) ) {
+					// maybe_earn() answers null both for "nothing to earn" and for a
+					// failed ledger write; this order would earn, so it was the latter.
+					++$out['failed'];
+					$keep[] = $order_id;
+				}
+			} catch ( \Throwable $e ) {
+				\StoreDash_Helpers::log_message(
+					'Rewards credit claim failed for an order: ' . $e->getMessage(),
+					'error',
+					array(
+						'user_id'  => $user_id,
+						'order_id' => $order_id,
+					)
+				);
+				++$out['failed'];
+				if ( in_array( $order_id, $unfinished, true ) ) {
+					$keep[] = $order_id;
+				}
 			}
+		}
+		if ( $keep !== $unfinished ) {
+			$this->write_unfinished( $user_id, $keep );
 		}
 		$out['amount'] = round( $out['amount'], 4 );
 		return $out;
+	}
+
+	/**
+	 * Whether an order from the unfinished list may still be claimed by this
+	 * account: a guest order or already its own, with its email, at the earn
+	 * status and not earned.
+	 *
+	 * @param mixed    $order         Order, or anything else when it is gone.
+	 * @param int      $user_id       Account.
+	 * @param string   $email         Account's customer key.
+	 * @param string[] $earn_statuses Earn statuses.
+	 * @return bool
+	 */
+	protected function can_finish( $order, int $user_id, string $email, array $earn_statuses ): bool {
+		return $order instanceof \WC_Order
+			&& ! $order instanceof \WC_Order_Refund
+			&& in_array( (int) $order->get_customer_id(), array( 0, $user_id ), true )
+			&& '' !== $email
+			&& Ledger::customer_key( (string) $order->get_billing_email() ) === $email
+			&& in_array( $order->get_status(), $earn_statuses, true )
+			&& '' === (string) $order->get_meta( Earn_Handler::META_EARNED, true );
+	}
+
+	/**
+	 * Link an order, tolerating an error raised after the link was saved (a
+	 * listener on WooCommerce's past-order hook): the order then belongs to the
+	 * account and must still earn.
+	 *
+	 * @param \WC_Order $order Guest order.
+	 * @param object    $user  WP_User.
+	 * @return \WC_Order The linked order.
+	 * @throws \Throwable When the order was not linked.
+	 */
+	protected function link_for_claim( \WC_Order $order, $user ) {
+		try {
+			$this->link_order( $order, $user );
+			return $order;
+		} catch ( \Throwable $e ) {
+			// Read it again: the object in hand carries the new customer id even
+			// when saving it failed.
+			$saved = $this->load_order( $order->get_id() );
+			if ( ! $saved instanceof \WC_Order || (int) $saved->get_customer_id() !== (int) $user->ID ) {
+				throw $e;
+			}
+			\StoreDash_Helpers::log_message(
+				'Rewards credit claim: error after linking an order: ' . $e->getMessage(),
+				'error',
+				array(
+					'user_id'  => (int) $user->ID,
+					'order_id' => $order->get_id(),
+				)
+			);
+			return $saved;
+		}
 	}
 
 	/**
@@ -449,8 +590,9 @@ class Claim_Service {
 	 * @param int    $user_id Logged-in user id (0 = logged out → invalid).
 	 * @param string $raw     Raw token from the link.
 	 * @param string $ip      Client IP, used only when there is no account ('' = unknown, not limited).
-	 * @return array|null { status: ok|invalid|expired|used, orders, earned, amount },
-	 *                    or null when the account is over the rate limit.
+	 * @return array|null { status: ok|invalid|expired|used|failed, orders, earned, amount },
+	 *                    or null when the account is over the rate limit. `failed` =
+	 *                    some orders are not done yet; the same link works again.
 	 */
 	public function redeem( int $user_id, string $raw, string $ip ) {
 		$bucket = $user_id > 0 ? 'u' . $user_id : $ip;
@@ -475,9 +617,17 @@ class Claim_Service {
 		$this->write_token( $user_id, $token );
 
 		try {
-			$out = array_merge( $out, $this->claim( $user_id ) );
+			$claimed = $this->claim( $user_id );
 		} catch ( \Throwable $e ) {
 			\StoreDash_Helpers::log_message( 'Rewards credit claim failed: ' . $e->getMessage(), 'error', array( 'user_id' => $user_id ) );
+			$claimed = array( 'failed' => 1 );
+		}
+		$failed = $claimed['failed'];
+		unset( $claimed['failed'] );
+		$out = array_merge( $out, $claimed );
+		if ( $failed > 0 ) {
+			$out['status'] = self::RESULT_FAILED;
+			$this->reopen_token( $user_id, (string) $token['hash'] );
 		}
 		return $out;
 	}
@@ -510,6 +660,21 @@ class Claim_Service {
 			'hash'    => $hash,
 			'expires' => $expires,
 		);
+	}
+
+	/**
+	 * Make a token usable again after a claim that did not finish. Only that
+	 * token: one issued meanwhile is left as it is.
+	 *
+	 * @param int    $user_id User id.
+	 * @param string $hash    Stored hash of the token the claim used.
+	 */
+	protected function reopen_token( int $user_id, string $hash ): void {
+		$token = $this->read_token( $user_id );
+		if ( $token && ( $token['hash'] ?? '' ) === $hash ) {
+			$token['used'] = 0;
+			$this->write_token( $user_id, $token );
+		}
 	}
 
 	/**
@@ -645,6 +810,60 @@ class Claim_Service {
 	 */
 	protected function write_token( int $user_id, array $token ): void {
 		update_user_meta( $user_id, self::META_TOKEN, $token );
+	}
+
+	/**
+	 * Ids of orders an earlier claim did not finish.
+	 *
+	 * @param int $user_id User id.
+	 * @return int[]
+	 */
+	protected function read_unfinished( int $user_id ): array {
+		$ids = $this->user_meta( $user_id, self::META_UNFINISHED );
+		return is_array( $ids ) ? array_values( array_filter( array_map( 'intval', $ids ) ) ) : array();
+	}
+
+	/**
+	 * Store the unfinished order ids (none = remove the meta).
+	 *
+	 * @param int   $user_id   User id.
+	 * @param int[] $order_ids Order ids.
+	 */
+	protected function write_unfinished( int $user_id, array $order_ids ): void {
+		if ( empty( $order_ids ) ) {
+			delete_user_meta( $user_id, self::META_UNFINISHED );
+			return;
+		}
+		update_user_meta( $user_id, self::META_UNFINISHED, $order_ids );
+	}
+
+	/**
+	 * Order by id.
+	 *
+	 * @param int $order_id Order id.
+	 * @return \WC_Order|false
+	 */
+	protected function load_order( int $order_id ) {
+		return wc_get_order( $order_id );
+	}
+
+	/**
+	 * Orders that belong to an account. Only used in the request that created
+	 * the account, so these are the ones linked in that request.
+	 *
+	 * @param int $user_id User id.
+	 * @return int[]
+	 */
+	protected function linked_order_ids( int $user_id ): array {
+		$ids = wc_get_orders(
+			array(
+				'customer_id' => $user_id,
+				'type'        => 'shop_order',
+				'return'      => 'ids',
+				'limit'       => 10,
+			)
+		);
+		return is_array( $ids ) ? array_map( 'intval', $ids ) : array();
 	}
 
 	/**

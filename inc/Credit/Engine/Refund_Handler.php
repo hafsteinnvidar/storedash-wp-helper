@@ -9,16 +9,20 @@
  *    at what is still unspent on the earn row.   idem `reverse:{refund_id}`
  * 2. If the order was (partly) paid with credit and `refund_credit_as_credit`
  *    is on, the credit-covered share of the refund comes back as a new
- *    credit-holding row (type `reverse`, positive, original expiry).
+ *    credit-holding row (type `reverse`, positive, original expiry), minus
+ *    credit whose earning order was itself refunded or cancelled meanwhile.
  *                                                idem `refund_credit:{refund_id}`
  *
- * Cancelling an order that earned credit reverses what is still unspent on its
- * earn row (`woocommerce_order_status_cancelled`). idem `reverse_cancel:{order_id}:{n}`
+ * An order that earned credit and is then cancelled or fails (a lost payment
+ * dispute) has what is still unspent on its earn row reversed
+ * (`woocommerce_order_status_{cancelled|failed}`). idem `reverse_cancel:{order_id}:{n}`
  *
  * A fully credit-paid order (total 0) can only get 0-amount refunds. When such
  * a refund returns line items and `refund_credit_as_credit` is on, the
  * returned items' share of the spent credit goes back (Spend_Handler::release_share).
  *                                                idem `release_refund:{refund_id}`
+ *
+ * Deleting a refund undoes none of this: the order gets a warning note.
  *
  * @package StoreDash\Credit\Engine
  * @since   1.17.0
@@ -85,7 +89,13 @@ class Refund_Handler {
 	public function register_hooks(): void {
 		add_action( 'woocommerce_order_refunded', array( $this, 'on_refund' ), 20, 2 );
 		add_action( 'woocommerce_order_status_cancelled', array( $this, 'on_cancelled' ), 20, 1 );
+		// A paid order can fail later (a lost dispute). A declined checkout never
+		// earned, so the handler leaves it alone.
+		add_action( 'woocommerce_order_status_failed', array( $this, 'on_cancelled' ), 20, 1 );
 		add_action( 'woocommerce_order_status_refunded', array( $this, 'on_status_refunded' ), 20, 1 );
+		// Refund deleted in wp-admin / through wc/v3: each fires only its own hook.
+		add_action( 'woocommerce_refund_deleted', array( $this, 'on_refund_deleted' ), 20, 2 );
+		add_action( 'woocommerce_rest_delete_shop_order_refund_object', array( $this, 'on_rest_refund_deleted' ), 20, 3 );
 	}
 
 	/**
@@ -146,7 +156,17 @@ class Refund_Handler {
 		if ( $share <= 0 ) {
 			return;
 		}
-		$this->spend()->release_share( $order, Money::round( $applied * $share, 'nearest', $decimals ), 'release_refund:' . $refund->get_id() );
+		// Round the running total, not each refund on its own, so the parts add up
+		// to exactly what was applied once everything is back (CI-23).
+		$before = 0.0;
+		foreach ( (array) $order->get_refunds() as $other ) {
+			if ( is_object( $other ) && (int) $other->get_id() < (int) $refund->get_id() ) {
+				$before += self::item_share( $order, $other );
+			}
+		}
+		$until  = Money::round( $applied * min( 1.0, round( $before + $share, 8 ) ), 'nearest', $decimals );
+		$amount = $until - Money::round( $applied * min( 1.0, round( $before, 8 ) ), 'nearest', $decimals );
+		$this->spend()->release_share( $order, $amount, 'release_refund:' . $refund->get_id() );
 	}
 
 	/**
@@ -244,6 +264,12 @@ class Refund_Handler {
 		if ( $earned <= 0 || $earn_id <= 0 ) {
 			return;
 		}
+		// Items returned before the earn were already left out of it, so measure
+		// this return against the goods that did earn. No meta → all of them.
+		$kept = 1 - (float) $order->get_meta( Earn_Handler::META_EARNED_RETURNED_SHARE, true );
+		if ( $kept > 0 ) {
+			$share = min( 1.0, $share / $kept );
+		}
 		$this->write_reverse( $order, $earn_id, Money::round( $earned * $share, 'nearest', $decimals ), 'reverse:' . $refund->get_id(), $refund->get_id() );
 	}
 
@@ -313,8 +339,9 @@ class Refund_Handler {
 	}
 
 	/**
-	 * Cancel handler: reverse the credit the order earned (what is still unspent
-	 * on the earn row; refunds may already have reversed part of it).
+	 * Cancel / fail handler: reverse the credit the order earned (what is still
+	 * unspent on the earn row; refunds may already have reversed part of it).
+	 * Both statuses share the key counter, so failed → cancelled takes nothing twice.
 	 *
 	 * When nothing the customer kept is left over (no part was spent), the earn
 	 * meta is cleared so reopening the order earns again, once, with idem
@@ -357,14 +384,18 @@ class Refund_Handler {
 			$order->delete_meta_data( Earn_Handler::META_EARNED );
 			$order->delete_meta_data( Earn_Handler::META_EARNED_ID );
 			$order->delete_meta_data( Earn_Handler::META_EARNED_REFUNDED_BASE );
+			$order->delete_meta_data( Earn_Handler::META_EARNED_RETURNED_SHARE );
 		}
 
 		$created = $result && ! empty( $result['created'] );
 		if ( $created ) {
 			$order->add_order_note(
 				sprintf(
-					/* translators: %s: credit amount */
-					__( 'Reversed %s rewards credit after cancellation.', 'storedash' ),
+					'failed' === $order->get_status()
+						/* translators: %s: credit amount */
+						? __( 'Reversed %s rewards credit because the order failed.', 'storedash' )
+						/* translators: %s: credit amount */
+						: __( 'Reversed %s rewards credit after cancellation.', 'storedash' ),
 					wp_strip_all_tags( wc_price( $taken, array( 'currency' => $order->get_currency() ) ) )
 				)
 			);
@@ -394,7 +425,12 @@ class Refund_Handler {
 				continue;
 			}
 			$meta = json_decode( (string) $row->meta, true );
-			if ( ! is_array( $meta ) || ! isset( $meta['allocated'] ) || ! is_array( $meta['allocated'] ) || ! array_key_exists( $earn_id, $meta['allocated'] ) ) {
+			// `earn_id` names the earn also when the credit was taken from a refund
+			// credit row instead (CI-13); older rows only have `allocated`.
+			$ours = is_array( $meta ) && ( isset( $meta['earn_id'] )
+				? (int) $meta['earn_id'] === $earn_id
+				: isset( $meta['allocated'] ) && is_array( $meta['allocated'] ) && array_key_exists( $earn_id, $meta['allocated'] ) );
+			if ( ! $ours ) {
 				continue;
 			}
 			$total += abs( (float) $row->amount );
@@ -403,7 +439,8 @@ class Refund_Handler {
 	}
 
 	/**
-	 * Return the credit-covered share of the refund as fresh credit.
+	 * Return the credit-covered share of the refund as fresh credit. The ledger
+	 * keeps the part whose earning order was refunded / cancelled (CI-13).
 	 *
 	 * @param \WC_Order        $order    Order.
 	 * @param \WC_Order_Refund $refund   Refund.
@@ -432,35 +469,106 @@ class Refund_Handler {
 			return;
 		}
 
-		$result = $this->ledger->add_credit(
+		$result = $this->ledger->refund_spend_as_credit(
+			$spend_id,
+			$amount,
 			array(
 				'customer_key' => $customer_key,
 				'user_id'      => $order->get_customer_id() ? (int) $order->get_customer_id() : null,
 				'order_id'     => $order->get_id(),
 				'refund_id'    => $refund->get_id(),
-				'amount'       => $amount,
 				'expires_at'   => $this->original_expiry( $spend_id ),
 				'idem_key'     => 'refund_credit:' . $refund->get_id(),
-				'type'         => Ledger::TYPE_REVERSE,
 				'meta'         => array( 'refund_of_spend_id' => $spend_id ),
 			)
 		);
 
+		if ( null === $result ) {
+			return; // The spend was released meanwhile: its credit is already back.
+		}
 		if ( is_wp_error( $result ) ) {
 			\StoreDash_Helpers::log_message( 'Rewards credit refund-as-credit failed: ' . $result->get_error_message(), 'error', array( 'order_id' => $order->get_id() ) );
 			return;
 		}
 
 		if ( ! empty( $result['created'] ) ) {
-			$order->add_order_note(
-				sprintf(
-					/* translators: %s: credit amount */
-					__( 'Refunded %s as rewards credit.', 'storedash' ),
-					wp_strip_all_tags( wc_price( $amount, array( 'currency' => $order->get_currency() ) ) )
-				)
-			);
-			Credit_Webhook::send( 'reversed', $result['row'] );
+			$returned = (float) $result['row']->amount;
+			$kept     = round( $amount - $returned, 4 );
+			if ( $returned > 0 ) {
+				$order->add_order_note(
+					sprintf(
+						/* translators: %s: credit amount */
+						__( 'Refunded %s as rewards credit.', 'storedash' ),
+						wp_strip_all_tags( wc_price( $returned, array( 'currency' => $order->get_currency() ) ) )
+					)
+				);
+			}
+			if ( $kept > Money::EPSILON ) {
+				$order->add_order_note(
+					sprintf(
+						/* translators: %s: credit amount */
+						__( '%s rewards credit was not returned: it was earned on an order that has since been refunded or cancelled.', 'storedash' ),
+						wp_strip_all_tags( wc_price( $kept, array( 'currency' => $order->get_currency() ) ) )
+					)
+				);
+			}
+			Credit_Webhook::send( 'reversed', $result['row'], $result['affected'] );
 		}
+	}
+
+	/**
+	 * Refund deleted through wc/v3 (`DELETE orders/{order_id}/refunds/{id}`).
+	 * The object's id is already 0 here, so the ids come from the request.
+	 *
+	 * @param mixed            $refund   Deleted refund.
+	 * @param mixed            $response Response.
+	 * @param \WP_REST_Request $request  Request.
+	 */
+	public function on_rest_refund_deleted( $refund, $response, $request ): void {
+		$this->on_refund_deleted( (int) $request['id'], (int) $request['order_id'] );
+	}
+
+	/**
+	 * A refund was deleted. Its credit changes stay in the ledger, and entering
+	 * the refund again (new id) changes the credit again, so tell the merchant
+	 * to correct it by hand (audit 2026-12-24 CI-10). No ledger change.
+	 *
+	 * @param int $refund_id Deleted refund id.
+	 * @param int $order_id  Order id.
+	 */
+	public function on_refund_deleted( $refund_id, $order_id ): void {
+		$refund_id = (int) $refund_id;
+		$order     = wc_get_order( $order_id );
+		if ( $refund_id <= 0 || ! $order instanceof \WC_Order || ! $this->refund_changed_credit( $order, $refund_id ) ) {
+			return;
+		}
+		$order->add_order_note(
+			sprintf(
+				/* translators: %d: refund id */
+				__( 'Refund #%d was deleted, but the rewards credit change it made was not undone. Check the customer\'s rewards credit and correct it by hand (add or deduct credit). Entering the refund again changes the credit again.', 'storedash' ),
+				$refund_id
+			)
+		);
+	}
+
+	/**
+	 * Whether a refund changed any credit, including a claw-back that found
+	 * nothing unspent and is only recorded as owed on the earn row.
+	 *
+	 * @param \WC_Order $order     Order.
+	 * @param int       $refund_id Refund id.
+	 * @return bool
+	 */
+	protected function refund_changed_credit( \WC_Order $order, int $refund_id ): bool {
+		foreach ( array( 'reverse:', 'refund_credit:', 'release_refund:' ) as $prefix ) {
+			if ( $this->ledger->find_by_idem( $prefix . $refund_id ) ) {
+				return true;
+			}
+		}
+		$earn_id = (int) $order->get_meta( Earn_Handler::META_EARNED_ID, true );
+		$earn    = $earn_id > 0 ? $this->ledger->get( $earn_id ) : null;
+		$meta    = $earn ? json_decode( (string) $earn->meta, true ) : null;
+		return is_array( $meta ) && isset( $meta['clawback_keys'][ 'reverse:' . $refund_id ] );
 	}
 
 	/**

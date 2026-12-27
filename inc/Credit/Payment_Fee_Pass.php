@@ -31,7 +31,8 @@
  * `storedash_payment_fees_adjusted` (gift cards) / `storedash_credit_fee_adjusted`
  * (Rewards credit) fire so the ledgers re-sync.
  *
- * Shared by both modules — one pass, one filter, claims in fee order.
+ * Shared by both modules — one pass, one filter, claims in fee order
+ * (`woocommerce_sort_fees_callback` keeps WooCommerce from sorting them by amount).
  *
  * @package StoreDash\Credit
  * @since   1.24.0
@@ -79,6 +80,15 @@ class Payment_Fee_Pass {
 	protected $claims = array();
 
 	/**
+	 * Claimed fee id => position, of the last pass that claimed any. Kept when a
+	 * pass without claims starts (Subscriptions recalculates recurring clones
+	 * before the order's fee lines are created from the main cart).
+	 *
+	 * @var array
+	 */
+	protected $positions = array();
+
+	/**
 	 * Running total (major units) of every fee finalised in this pass.
 	 *
 	 * @var float
@@ -117,6 +127,7 @@ class Payment_Fee_Pass {
 		// Before every fee producer: start a fresh pass.
 		add_action( 'woocommerce_cart_calculate_fees', array( $this, 'begin' ), -1000, 1 );
 		add_filter( 'woocommerce_cart_totals_get_fees_from_cart_taxes', array( $this, 'finalize' ), PHP_INT_MAX, 2 );
+		add_filter( 'woocommerce_sort_fees_callback', array( $this, 'sort_fees' ), PHP_INT_MAX, 3 );
 
 		// Order side.
 		add_action( 'woocommerce_order_before_calculate_totals', array( $this, 'order_before_totals' ), PHP_INT_MAX, 2 );
@@ -143,7 +154,28 @@ class Payment_Fee_Pass {
 	 *                         given what is still payable before this fee.
 	 */
 	public function claim( string $fee_id, callable $cap ): void {
-		$this->claims[ $fee_id ] = $cap;
+		if ( empty( $this->claims ) ) {
+			$this->positions = array(); // First claim of this pass.
+		}
+		$this->claims[ $fee_id ]    = $cap;
+		$this->positions[ $fee_id ] = array_search( $fee_id, array_keys( $this->claims ), true );
+	}
+
+	/**
+	 * Keep our fees last and in claim order (credit, then cards as applied).
+	 * WooCommerce sorts fees by amount, smallest discount first, so a card with a
+	 * small provisional amount would be finalised before the credit and pay with
+	 * its full balance.
+	 *
+	 * @param int    $order WooCommerce's answer (-1 or 1).
+	 * @param object $a     Cart fee.
+	 * @param object $b     Cart fee.
+	 * @return int
+	 */
+	public function sort_fees( $order, $a, $b ) {
+		$pos_a = $this->positions[ isset( $a->id ) ? (string) $a->id : '' ] ?? -1;
+		$pos_b = $this->positions[ isset( $b->id ) ? (string) $b->id : '' ] ?? -1;
+		return $pos_a === $pos_b ? $order : $pos_a <=> $pos_b; // Equal = neither is ours.
 	}
 
 	/**

@@ -36,12 +36,14 @@ define( 'WOODASH_HELPER_URL', STOREDASH_URL );
 // Helper functions (must be loaded first)
 require_once STOREDASH_PATH . 'inc/utilities/helper-functions.php';
 
-// Load text domain for translations
+// Load text domain for translations. Before WooCommerce's own init (priority 0),
+// where the block checkout field labels are built.
 add_action(
 	'init',
 	function () {
 		load_plugin_textdomain( 'storedash', false, dirname( plugin_basename( __FILE__ ) ) . '/languages' );
-	}
+	},
+	-1
 );
 
 // Register activation hook

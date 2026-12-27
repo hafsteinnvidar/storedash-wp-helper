@@ -50,7 +50,14 @@ class Earn_Handler {
 	const META_EARNED_REFUNDED_BASE = '_storedash_credit_earned_refunded_base';
 
 	/**
-	 * Number of times earned credit was reversed by a cancel. A reopened order
+	 * Order with total 0: share of the goods (0..1) already returned when the
+	 * credit was earned (left out of the earn; Refund_Handler measures later
+	 * returns against the rest). Absent = nothing.
+	 */
+	const META_EARNED_RETURNED_SHARE = '_storedash_credit_earned_returned_share';
+
+	/**
+	 * Number of times earned credit was reversed by a cancel or fail. A reopened order
 	 * re-earns with idem `earn:{order_id}:{n+1}`.
 	 */
 	const META_EARN_CANCELS = '_storedash_credit_earn_cancels';
@@ -215,6 +222,10 @@ class Earn_Handler {
 		$order->update_meta_data( self::META_EARNED, wc_format_decimal( $row->amount, $decimals ) );
 		$order->update_meta_data( self::META_EARNED_ID, (int) $row->id );
 		$order->update_meta_data( self::META_EARNED_REFUNDED_BASE, wc_format_decimal( $refunded_before, $decimals ) );
+		if ( $calc['returned_share'] > 0 ) {
+			// A fraction, not money: price decimals (0 for ISK) would round it away.
+			$order->update_meta_data( self::META_EARNED_RETURNED_SHARE, wc_format_decimal( $calc['returned_share'], 8 ) );
+		}
 		$order->add_order_note(
 			sprintf(
 				/* translators: 1: credit amount, 2: rule name, 3: expiry text */
@@ -260,7 +271,7 @@ class Earn_Handler {
 	 * @param array     $settings   Normalized settings.
 	 * @param int       $as_user_id Score the order as this account's (claim estimate of a
 	 *                              guest order the claim will link to it); 0 = the order's own customer.
-	 * @return array|null { rule: array, amount: float, refunded_before: float } or null when nothing.
+	 * @return array|null { rule: array, amount: float, refunded_before: float, returned_share: float } or null when nothing.
 	 */
 	public function calculate( \WC_Order $order, array $settings, int $as_user_id = 0 ) {
 		$rules = $this->rules->get_enabled();
@@ -282,10 +293,23 @@ class Earn_Handler {
 		);
 		// Refunds made before the earn never earn (later ones are reversed pro-rata).
 		$refunded_before = (float) $order->get_total_refunded();
+		$returned_share  = 0.0;
+		$kept            = 1.0;
 		if ( $refunded_before > 0 ) {
-			$basis *= 1 - Refund_Handler::share( $refunded_before, (float) $order->get_total() );
+			$kept = 1 - Refund_Handler::share( $refunded_before, (float) $order->get_total() );
+		} elseif ( (float) $order->get_total() <= 0 ) {
+			// Paid in full with a gift card / credit: its refunds are 0-amount, so
+			// go by the goods returned (CI-11).
+			$returned_share = $this->returned_share( $order );
+			$kept           = 1 - $returned_share;
 		}
-		$amount = Earn_Calculator::amount( $rule, $basis, $settings, wc_get_price_decimals() );
+		$basis *= $kept;
+		$scaled = $rule;
+		if ( 'fixed' === ( $rule['kind'] ?? 'percent' ) ) {
+			// A fixed amount ignores the size of the basis, so scale it itself (CI-8).
+			$scaled['value'] = (float) ( $rule['value'] ?? 0 ) * $kept;
+		}
+		$amount = Earn_Calculator::amount( $scaled, $basis, $settings, wc_get_price_decimals() );
 		if ( $amount <= 0 ) {
 			return null;
 		}
@@ -294,7 +318,25 @@ class Earn_Handler {
 			'rule'            => $rule,
 			'amount'          => $amount,
 			'refunded_before' => $refunded_before,
+			'returned_share'  => $returned_share,
 		);
+	}
+
+	/**
+	 * Share of the order's goods its refunds returned so far (0..1).
+	 *
+	 * @param \WC_Order $order Order.
+	 * @return float
+	 */
+	protected function returned_share( \WC_Order $order ): float {
+		$share = 0.0;
+		foreach ( (array) $order->get_refunds() as $refund ) {
+			if ( is_object( $refund ) ) {
+				$share += Refund_Handler::item_share( $order, $refund );
+			}
+		}
+		// Float residue must not leave a sliver of goods that still earns.
+		return $share > 1 - 1e-6 ? 1.0 : $share;
 	}
 
 	/**

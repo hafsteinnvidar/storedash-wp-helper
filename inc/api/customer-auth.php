@@ -246,9 +246,10 @@ class StoreDash_API_Customer_Auth {
 		 * wp_authenticate() rather than wp_check_password(): it runs the full
 		 * 'authenticate' filter chain and fires 'wp_login_failed', so existing
 		 * brute-force/lockout plugins (Wordfence et al.) keep seeing storefront
-		 * login attempts exactly as they see wp-login.php ones.
+		 * login attempts exactly as they see wp-login.php ones. Called once per
+		 * attempt, so one wrong password is one failure to those plugins.
 		 */
-		$user = wp_authenticate( $email, $password );
+		$user = wp_authenticate( $email, $this->stored_password_form( $email, $password ) );
 
 		if ( is_wp_error( $user ) ) {
 			// Deliberately generic: never reveal whether the account exists.
@@ -292,7 +293,8 @@ class StoreDash_API_Customer_Auth {
 			$args['last_name'] = $last;
 		}
 
-		$user_id = wc_create_new_customer( $email, '', (string) $request->get_param( 'password' ), $args );
+		// Slashed, as My Account and checkout store it (see stored_password_form()).
+		$user_id = wc_create_new_customer( $email, '', wp_slash( (string) $request->get_param( 'password' ) ), $args );
 
 		if ( is_wp_error( $user_id ) ) {
 			// WooCommerce's own messages are already customer-safe and localized
@@ -415,10 +417,54 @@ class StoreDash_API_Customer_Auth {
 		}
 
 		// Fires after_password_reset, which revokes every existing token for this
-		// user (see StoreDash_Customer_Tokens::register_hooks).
-		reset_password( $user, $password );
+		// user (see StoreDash_Customer_Tokens::register_hooks). Slashed, as
+		// wp-login.php stores it (see stored_password_form()).
+		reset_password( $user, wp_slash( $password ) );
 
 		return rest_ensure_response( array( 'success' => true ) );
+	}
+
+	/**
+	 * The form of a password (slashed or as typed) to authenticate with.
+	 *
+	 * WordPress and WooCommerce forms hash the slashed password ($_POST is
+	 * slashed, and core never unslashes it): it's is stored as it\'s. A REST
+	 * parameter is not slashed. Accounts created here before 2026-12-27, or
+	 * through wc/v3, hold the password as typed, so both must keep working.
+	 *
+	 * Only picks the form; wp_authenticate() still decides the login. Looks the
+	 * account up in its order (username, then email).
+	 *
+	 * @param string $login    Email or username.
+	 * @param string $password Password as typed.
+	 * @return string As typed when the stored hash is of that form, else slashed.
+	 */
+	private function stored_password_form( string $login, string $password ): string {
+		$slashed = wp_slash( $password );
+		if ( $slashed === $password ) {
+			return $password;
+		}
+
+		$login   = sanitize_user( $login );
+		$checked = false;
+		foreach ( array( 'login', 'email' ) as $field ) {
+			$user = get_user_by( $field, $login );
+			if ( ! $user ) {
+				continue;
+			}
+			$checked = true;
+			// Trimmed like wp_authenticate() does.
+			if ( wp_check_password( trim( $password ), $user->user_pass, $user->ID ) ) {
+				return $password;
+			}
+		}
+
+		if ( ! $checked ) {
+			// Same work for an unknown account, so timing says nothing new about it.
+			wp_hash_password( $password );
+		}
+
+		return $slashed;
 	}
 
 	/**

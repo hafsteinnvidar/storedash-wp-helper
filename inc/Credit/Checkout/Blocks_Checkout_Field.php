@@ -101,15 +101,18 @@ class Blocks_Checkout_Field {
 
 			woocommerce_register_additional_checkout_field(
 				array(
-					'id'       => self::FIELD_ID,
-					'label'    => sprintf(
+					'id'                         => self::FIELD_ID,
+					'label'                      => sprintf(
 						/* translators: %s: formatted balance */
 						__( 'Use my rewards credit (available: %s)', 'storedash' ),
 						$available
 					),
-					'location' => 'order',
-					'type'     => 'checkbox',
-					'required' => false,
+					'location'                   => 'order',
+					'type'                       => 'checkbox',
+					'required'                   => false,
+					// Not on the order page or in order emails: the label carries the
+					// balance from before this order, and the fee line shows the credit.
+					'show_in_order_confirmation' => false,
 				)
 			);
 		} catch ( \Exception $e ) {

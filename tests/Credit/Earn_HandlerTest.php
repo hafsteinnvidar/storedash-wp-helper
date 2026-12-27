@@ -279,6 +279,39 @@ class Earn_HandlerTest extends TestCase {
 		$this->assertSame( '50.00', $order->get_meta( Earn_Handler::META_EARNED_REFUNDED_BASE ) );
 	}
 
+	/** @return array[] refunded before the earn, expected amount */
+	public function fixed_rule_refund_cases(): array {
+		return array(
+			'nothing refunded' => array( 0.0, 1000.0 ),
+			'half refunded'    => array( 5000.0, 500.0 ),
+			'90% refunded'     => array( 9000.0, 100.0 ),
+			'all refunded'     => array( 10000.0, null ),
+		);
+	}
+
+	/** @dataProvider fixed_rule_refund_cases */
+	public function test_ci8_fixed_rule_earns_only_for_the_unrefunded_part( float $refunded, ?float $expected ): void {
+		$rule               = self::rule(
+			array(
+				'kind'  => 'fixed',
+				'value' => 1000,
+			)
+		);
+		$order              = self::order( 903, 10000.0, array( 10000 ) );
+		$order->status      = 'completed';
+		$order->customer_id = 42;
+		$order->refunded    = $refunded;
+
+		$result = $this->handler_with( array( $rule ), new Credit_Test_Eligibility() )->maybe_earn( $order, Settings::get() );
+
+		if ( null === $expected ) {
+			$this->assertNull( $result );
+			return;
+		}
+		$this->assertEquals( $expected, (float) $result['row']->amount );
+		$this->assertSame( 1000, $rule['value'], 'the rule itself is untouched' );
+	}
+
 	public function test_mf7_no_refund_earns_full_basis_and_records_zero_base(): void {
 		$order         = self::order( 902, 100.0, array( 50, 50 ) );
 		$order->status = 'completed';

@@ -13,7 +13,9 @@ if ( ! defined( 'ABSPATH' ) ) {
  * CURRENT session user only, so the dashboard has no way to look up an
  * arbitrary customer's balance by email. This reads shop_coupon posts with
  * discount_type=smart_coupon whose email_restrictions contain the requested
- * email, and sums the amount across valid (non-expired, amount>0) coupons.
+ * email, and sums the amount across valid coupons: amount>0, not expired
+ * (Smart Coupons' own expiry time included) and usage limit not reached. The
+ * per-user limit is left out: it depends on who redeems.
  *
  * Read-only. Depends on the Smart Coupons (StoreApps) plugin; when it is not
  * active, responds with smart_coupons_active:false and an empty balance.
@@ -114,17 +116,25 @@ class StoreDash_API_Smart_Coupons {
 			$coupon  = new WC_Coupon( $coupon_id );
 			$amount  = (float) $coupon->get_amount();
 			$expires = $coupon->get_date_expires();
-			$valid   = $amount > 0 && ( ! $expires || $expires->getTimestamp() > time() );
+			// Smart Coupons keeps a coupon valid past midnight of its expiry date
+			// by this many seconds (its "Coupon expiry time" field).
+			$expiry_ts = $expires ? $expires->getTimestamp() + (int) $coupon->get_meta( 'wc_sc_expiry_time' ) : null;
+			// A partly spent credit keeps its remainder, but WooCommerce refuses
+			// the coupon once its usage limit is reached.
+			$usage_limit   = (int) $coupon->get_usage_limit();
+			$limit_reached = $usage_limit > 0 && (int) $coupon->get_usage_count() >= $usage_limit;
+			$valid         = $amount > 0 && ( null === $expiry_ts || $expiry_ts > time() ) && ! $limit_reached;
 			if ( $valid ) {
 				$balance += $amount;
 			}
 			$coupons[] = array(
-				'id'              => $coupon_id,
-				'code'            => $coupon->get_code(),
-				'amount'          => (string) $amount,
-				'original_amount' => (string) $coupon->get_meta( 'wc_sc_original_amount' ),
-				'expires'         => $expires ? $expires->date( 'c' ) : null,
-				'is_valid'        => $valid,
+				'id'                  => $coupon_id,
+				'code'                => $coupon->get_code(),
+				'amount'              => (string) $amount,
+				'original_amount'     => (string) $coupon->get_meta( 'wc_sc_original_amount' ),
+				'expires'             => $expires ? $expires->date( 'c' ) : null,
+				'is_valid'            => $valid,
+				'usage_limit_reached' => $limit_reached,
 			);
 		}
 

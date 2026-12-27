@@ -72,11 +72,21 @@ class Expiry_Cron {
 		for ( $i = 0; $i < self::MAX_BATCHES; $i++ ) {
 			$batch = $this->ledger->expire_batch();
 			foreach ( $batch['results'] as $result ) {
-				Credit_Webhook::send( 'expired', $result['row'], $result['affected'] );
+				$this->send_webhook( $result['row'], $result['affected'] );
 			}
 			if ( $batch['selected'] < Ledger::EXPIRE_BATCH || 0 === $batch['progressed'] ) {
 				break;
 			}
 		}
+	}
+
+	/**
+	 * Send the ledger webhook for one expired row.
+	 *
+	 * @param object $row      Ledger row.
+	 * @param array  $affected Earn rows whose `remaining` changed.
+	 */
+	protected function send_webhook( $row, array $affected ): void {
+		Credit_Webhook::send( 'expired', $row, $affected );
 	}
 }

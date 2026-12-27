@@ -262,14 +262,14 @@ class Memory_Ledger extends Ledger {
 		return $out;
 	}
 
-	protected function db_sum_refund_credit( int $order_id ): float {
-		$sum = 0.0;
+	protected function db_refund_credit_rows( int $order_id ): array {
+		$out = array();
 		foreach ( $this->rows as $row ) {
 			if ( (int) $row->order_id === $order_id && Ledger::TYPE_REVERSE === $row->type && null !== $row->remaining && 0 === strpos( $row->idem_key, 'refund_credit:' ) ) {
-				$sum += (float) $row->amount;
+				$out[] = clone $row;
 			}
 		}
-		return $sum;
+		return $out;
 	}
 
 	protected function db_begin(): void {
@@ -292,6 +292,24 @@ class Memory_Ledger extends Ledger {
 			$this->rows     = $this->snapshot;
 			$this->snapshot = null;
 		}
+	}
+}
+
+/**
+ * Memory ledger where another request commits right before the locked
+ * open-rows read (it held the lock this call was waiting for).
+ */
+class Racing_Consume_Ledger extends Memory_Ledger {
+	/** @var callable|null Runs once, at the next locked open-rows read. */
+	public $winner = null;
+
+	protected function db_open_rows_for_user( int $user_id, string $now, bool $lock ): array {
+		if ( $lock && $this->winner ) {
+			$winner       = $this->winner;
+			$this->winner = null;
+			$winner();
+		}
+		return parent::db_open_rows_for_user( $user_id, $now, $lock );
 	}
 }
 
@@ -455,6 +473,43 @@ class LedgerTest extends TestCase {
 		$this->assertSame( 100.0, $this->ledger->balance( 'a@b.is' ) );
 		$this->assertCount( 1, $this->ledger->rows );
 		$this->assertSame( 1, $this->ledger->rollbacks );
+	}
+
+	/** @return array[] */
+	public function same_key_race_cases(): array {
+		return array(
+			'same key: the winner is replayed'   => array( 'spend:9', true ),
+			'other key: the balance really is 0' => array( 'spend:10', false ),
+		);
+	}
+
+	/** @dataProvider same_key_race_cases */
+	public function test_ci22_consume_that_waited_for_the_same_key_returns_its_row( string $winner_key, bool $replayed ): void {
+		$ledger = new Racing_Consume_Ledger();
+		$ledger->add_credit(
+			array(
+				'customer_key' => 'a@b.is',
+				'user_id'      => 5,
+				'idem_key'     => 'earn:1',
+				'amount'       => 100,
+			)
+		);
+		$ledger->winner = static function () use ( $ledger, $winner_key ) {
+			$ledger->consume_for_user( 5, 'a@b.is', 100, array( 'idem_key' => $winner_key ) );
+		};
+
+		$result = $ledger->consume_for_user( 5, 'a@b.is', 100, array( 'idem_key' => 'spend:9' ) );
+
+		if ( $replayed ) {
+			$this->assertIsArray( $result );
+			$this->assertFalse( $result['created'] );
+			$this->assertSame( 'spend:9', $result['row']->idem_key );
+		} else {
+			$this->assertInstanceOf( WP_Error::class, $result );
+			$this->assertSame( 'storedash_credit_insufficient', $result->get_error_code() );
+		}
+		$this->assertSame( 0.0, $ledger->balance_for_user( 5 ) );
+		$this->assertCount( 2, $ledger->rows, 'spent once' );
 	}
 
 	public function test_consume_never_crosses_customers(): void {

@@ -124,6 +124,7 @@ namespace {
 			$this->assertSame( 'order', $field['location'] );
 			$this->assertSame( 'checkbox', $field['type'] );
 			$this->assertFalse( $field['required'] );
+			$this->assertFalse( $field['show_in_order_confirmation'], 'a checkout prompt, not order information (audit 2026-12-24 CI-6)' );
 
 			return (string) $field['label'];
 		}

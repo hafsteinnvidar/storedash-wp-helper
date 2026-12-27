@@ -152,6 +152,11 @@ class Credit_Grant_Controller extends Abstract_Credit_Controller {
 		$balance = $this->ledger->balance_for_user( $user_id );
 		$take    = min( $abs_amount, $balance );
 		if ( $take <= 0 ) {
+			// The same call may have emptied the balance since the check above (CI-22).
+			$existing = $this->ledger->find_by_idem( 'adjust:' . $idem );
+			if ( $existing ) {
+				return rest_ensure_response( array( 'row' => $this->format_row( $existing ) ) );
+			}
 			return $this->error( 'storedash_credit_insufficient', 'Customer has no rewards credit to adjust', 409 );
 		}
 

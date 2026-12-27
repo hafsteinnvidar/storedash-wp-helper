@@ -8,7 +8,9 @@
  * emailed token only works for the account it was issued to.
  *
  * 200 `{ status: "ok", orders, earned, amount }`; 400 `storedash_credit_claim_invalid|expired|used`
- * (data.claim_status = the same word); 429 when the account is over the rate limit.
+ * (data.claim_status = the same word); 500 `storedash_credit_claim_failed` (some
+ * orders are not done yet, the same link works again); 429 when the account is
+ * over the rate limit.
  *
  * @package StoreDash\Credit\Controllers
  * @since   1.37.0
@@ -76,7 +78,7 @@ class Credit_Claim_Controller {
 				'storedash_credit_claim_' . $result['status'],
 				self::failure_message( $result['status'] ),
 				array(
-					'status'       => 400,
+					'status'       => Claim_Service::RESULT_FAILED === $result['status'] ? 500 : 400,
 					'claim_status' => $result['status'],
 				)
 			);
@@ -98,7 +100,7 @@ class Credit_Claim_Controller {
 	/**
 	 * Shopper-facing reason a claim did not run.
 	 *
-	 * @param string $status invalid|expired|used.
+	 * @param string $status invalid|expired|used|failed.
 	 * @return string
 	 */
 	public static function failure_message( string $status ): string {
@@ -107,6 +109,8 @@ class Credit_Claim_Controller {
 				return __( 'This claim link has expired.', 'storedash' );
 			case Claim_Service::RESULT_USED:
 				return __( 'This claim link has already been used.', 'storedash' );
+			case Claim_Service::RESULT_FAILED:
+				return __( 'Some orders could not be added. Please open the link again.', 'storedash' );
 			default:
 				return __( 'This claim link is not valid for the account you are logged in to.', 'storedash' );
 		}

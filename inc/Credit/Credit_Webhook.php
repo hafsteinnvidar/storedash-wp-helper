@@ -68,9 +68,36 @@ class Credit_Webhook {
 			return false;
 		}
 
-		$decimals = wc_get_price_decimals();
-		$store_id = (string) get_option( 'woodash_store_id', '' );
+		return self::post(
+			$url,
+			self::ledger_payload(
+				$event,
+				$row,
+				$affected,
+				(string) get_option( 'woodash_store_id', '' ),
+				get_site_url(),
+				current_time( 'mysql', true ),
+				wc_get_price_decimals()
+			)
+		);
+	}
 
+	/**
+	 * Body of a ledger event.
+	 *
+	 * Pure — unit tested; the shape is the contract with storedash-sync's
+	 * store_credit receiver.
+	 *
+	 * @param string $event     Logical event, see send().
+	 * @param object $row       Ledger row (DB object).
+	 * @param array  $affected  Earn rows whose `remaining` changed: [{id, remaining, revision}].
+	 * @param string $store_id  Store id.
+	 * @param string $store_url Store URL.
+	 * @param string $timestamp UTC "Y-m-d H:i:s".
+	 * @param int    $decimals  Store price decimals.
+	 * @return array
+	 */
+	public static function ledger_payload( string $event, $row, array $affected, string $store_id, string $store_url, string $timestamp, int $decimals ): array {
 		$affected_out = array();
 		foreach ( $affected as $item ) {
 			if ( ! isset( $item['id'] ) ) {
@@ -86,16 +113,14 @@ class Credit_Webhook {
 			$affected_out[] = $entry;
 		}
 
-		$payload = array(
+		return array(
 			'action'    => self::action_name( $event ),
 			'store_id'  => $store_id,
-			'store_url' => get_site_url(),
-			'timestamp' => current_time( 'mysql', true ),
+			'store_url' => $store_url,
+			'timestamp' => $timestamp,
 			'row'       => Money::format_row( $row, $store_id, $decimals ),
 			'affected'  => $affected_out,
 		);
-
-		return self::post( $url, $payload );
 	}
 
 	/**

@@ -7,6 +7,7 @@
  * - CI-33: a replayed adjust returns the original row instead of 409;
  * - CI-6: a failed rule insert rolls the whole sync back and the controller
  *   answers non-2xx; rule names are cut by character, not byte;
+ * - CI-19 (2026-12-24): so does a failed DELETE or COMMIT;
  * - CI-3: an explicit amount 0 means "apply nothing", only null/'' means max.
  *
  * Runs against the real Ledger logic (Memory_Ledger from LedgerTest.php).
@@ -94,9 +95,16 @@ class Credit_Rules_Test_WPDB {
 	public $inserted   = array();
 	/** @var callable|null Returns false to fail an insert. */
 	public $insert_hook = null;
+	/** @var string Queries starting with this fail; '' = none. */
+	public $fail_query = '';
 	public function query( $sql ) {
 		$this->queries[] = $sql;
-		return true;
+		if ( '' !== $this->fail_query && 0 === strpos( $sql, $this->fail_query ) ) {
+			$this->last_error = 'Lock wait timeout exceeded';
+			return false;
+		}
+		$this->last_error = '';
+		return 0 === strpos( $sql, 'DELETE' ) ? 0 : true; // 0 rows = an empty table, not a failure.
 	}
 	public function insert( $table, $data, $format = null ) {
 		if ( $this->insert_hook && false === call_user_func( $this->insert_hook, $data ) ) {
@@ -288,6 +296,34 @@ class Credit_ControllersTest extends TestCase {
 		$this->assertSame( $first['row'], $replay['row'] );
 	}
 
+	public function test_ci22_adjust_emptied_by_the_same_call_in_parallel_returns_its_row(): void {
+		$ledger = new class() extends Memory_Ledger {
+			/** @var callable|null Runs once, right before the balance pre-check. */
+			public $winner = null;
+
+			public function balance_for_user( int $user_id ): float {
+				if ( $this->winner ) {
+					$winner       = $this->winner;
+					$this->winner = null;
+					$winner( $user_id );
+				}
+				return parent::balance_for_user( $user_id );
+			}
+		};
+		$this->ledger = $ledger;
+		$this->seed_credit( 'a@example.com', 50 );
+		$ledger->winner = static function ( $user_id ) use ( $ledger ) {
+			$ledger->consume_for_user( $user_id, 'a@example.com', 50, array( 'idem_key' => 'adjust:same', 'type' => Ledger::TYPE_ADJUST ) );
+		};
+
+		$result = ( new Credit_Grant_Controller( $ledger ) )->adjust(
+			new WP_REST_Request( array( 'email' => 'a@example.com', 'amount' => -50, 'idem_key' => 'same', 'note' => 'n' ) )
+		);
+
+		$this->assertIsArray( $result, 'not a 409: the adjust went through' );
+		$this->assertCount( 2, $ledger->rows );
+	}
+
 	public function test_ci33_new_adjust_on_empty_balance_still_409s(): void {
 		$result = ( new Credit_Grant_Controller( $this->ledger ) )->adjust(
 			new WP_REST_Request( array( 'email' => 'a@example.com', 'amount' => -5, 'idem_key' => 'fresh', 'note' => 'n' ) )
@@ -350,6 +386,48 @@ class Credit_ControllersTest extends TestCase {
 		$this->assertIsArray( $result );
 		$this->assertTrue( $result['success'] );
 		$this->assertSame( 2, $result['rules_synced'] );
+		$this->assertSame( 'COMMIT', end( $wpdb->queries ) );
+	}
+
+	/** The silent case: nothing in the payload can hit the UNIQUE key of a row the DELETE left behind. */
+	public static function failing_replace_queries(): array {
+		return array(
+			'delete, last rule removed' => array( 'DELETE', array() ),
+			'delete, all rules new'     => array( 'DELETE', array( self::rule( 'new-1' ) ) ),
+			'commit'                    => array( 'COMMIT', array( self::rule( 'ok-1' ) ) ),
+		);
+	}
+
+	/** @dataProvider failing_replace_queries */
+	public function test_ci19_failed_delete_or_commit_rolls_back_and_sync_answers_500( string $query, array $rules ): void {
+		$wpdb                    = new Credit_Rules_Test_WPDB();
+		$wpdb->fail_query        = $query;
+		$GLOBALS['wpdb']         = $wpdb;
+		$before                  = get_option( Settings::OPTION, null );
+		StoreDash_Helpers::$logs = array();
+
+		$result = ( new Credit_Sync_Controller( null, $this->ledger ) )->sync(
+			new WP_REST_Request(
+				array(
+					'settings' => array( 'enabled' => true, 'max_spend_pct' => 12 ),
+					'rules'    => $rules,
+				)
+			)
+		);
+
+		$this->assertInstanceOf( WP_Error::class, $result );
+		$this->assertSame( 'storedash_credit_rules_failed', $result->get_error_code() );
+		$this->assertSame( 500, $result->data['status'] );
+		$this->assertSame( 'ROLLBACK', end( $wpdb->queries ) );
+		$this->assertStringContainsString( 'Lock wait timeout', StoreDash_Helpers::$logs[0]['message'], 'error read before ROLLBACK clears it' );
+		$this->assertSame( $before, get_option( Settings::OPTION, null ), 'settings untouched' );
+	}
+
+	public function test_ci19_empty_rule_list_on_an_empty_table_still_succeeds(): void {
+		$wpdb            = new Credit_Rules_Test_WPDB();
+		$GLOBALS['wpdb'] = $wpdb;
+
+		$this->assertSame( 0, ( new Rules_Repository() )->replace_all( array() ) );
 		$this->assertSame( 'COMMIT', end( $wpdb->queries ) );
 	}
 

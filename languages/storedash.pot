@@ -2030,3 +2030,112 @@ msgstr ""
 #: inc/Checkout/FreeShipping/Free_Shipping_Bar.php
 msgid "You've unlocked free shipping"
 msgstr ""
+
+#: inc/Credit/Checkout/Classic_Checkout.php
+#: inc/Credit/Engine/Spend_Handler.php
+msgid "Rewards credit"
+msgstr ""
+
+#: inc/Credit/Checkout/Classic_Checkout.php
+#, php-format
+msgid "Available: %s"
+msgstr ""
+
+#: inc/Credit/Checkout/Classic_Checkout.php
+#, php-format
+msgid "%1$s expires %2$s"
+msgstr ""
+
+#: inc/Credit/Checkout/Classic_Checkout.php
+msgid "Use my rewards credit"
+msgstr ""
+
+#: inc/Credit/Checkout/Blocks_Checkout_Field.php
+#, php-format
+msgid "Use my rewards credit (available: %s)"
+msgstr ""
+
+#: inc/Credit/Checkout/Classic_Checkout.php
+msgid "Amount to use"
+msgstr ""
+
+#: inc/Credit/Checkout/Classic_Checkout.php
+#, php-format
+msgid "Leave empty to use up to %s."
+msgstr ""
+
+#: inc/Credit/Checkout/Classic_Checkout.php
+msgid "Rewards credit cannot be used on this order."
+msgstr ""
+
+#: inc/Credit/Checkout/Classic_Checkout.php
+msgid "Your rewards credit choice could not be saved. Please try again."
+msgstr ""
+
+#: inc/Credit/Blocks/Store_API_Integration.php
+#: inc/Credit/Checkout/Classic_Checkout.php
+msgid "Please log in to use rewards credit."
+msgstr ""
+
+#: inc/Credit/Engine/Spend_Handler.php
+msgid "Your rewards credit balance no longer covers the amount applied. Please refresh the page and try again."
+msgstr ""
+
+#: inc/Credit/Engine/Spend_Handler.php
+msgid "Rewards credit could not be applied. Please try again."
+msgstr ""
+
+#: inc/Credit/Engine/Spend_Handler.php
+msgid "The rewards credit used on this order is no longer available, so the order cannot be paid right now. Please try again later or place a new order."
+msgstr ""
+
+#: inc/Credit/Checkout/Account_Prompt.php
+msgid "Create an account below to earn rewards credit on eligible purchases."
+msgstr ""
+
+#: inc/Credit/Checkout/Claim_Form.php
+#, php-format
+msgid "Claim rewards credit for your earlier orders. They will be added to the account %s."
+msgstr ""
+
+#: inc/Credit/Checkout/Claim_Form.php
+msgid "Claim my rewards credit"
+msgstr ""
+
+#: inc/Credit/Checkout/Claim_Form.php
+msgid "Log in to the account you just created to claim your rewards credit."
+msgstr ""
+
+#: inc/Credit/Checkout/Claim_Form.php
+#, php-format
+msgid "Your earlier orders were added to your account, with %s in rewards credit."
+msgstr ""
+
+#: inc/Credit/Checkout/Claim_Form.php
+msgid "Your earlier orders were added to your account."
+msgstr ""
+
+#: inc/Credit/Checkout/Claim_Form.php
+msgid "Your session has expired. Please open the link from the email again."
+msgstr ""
+
+#: inc/Credit/Checkout/Claim_Form.php
+#: inc/Credit/Controllers/Credit_Claim_Controller.php
+msgid "Too many attempts. Please try again shortly."
+msgstr ""
+
+#: inc/Credit/Controllers/Credit_Claim_Controller.php
+msgid "This claim link has expired."
+msgstr ""
+
+#: inc/Credit/Controllers/Credit_Claim_Controller.php
+msgid "This claim link has already been used."
+msgstr ""
+
+#: inc/Credit/Controllers/Credit_Claim_Controller.php
+msgid "Some orders could not be added. Please open the link again."
+msgstr ""
+
+#: inc/Credit/Controllers/Credit_Claim_Controller.php
+msgid "This claim link is not valid for the account you are logged in to."
+msgstr ""

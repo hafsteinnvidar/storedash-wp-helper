@@ -121,15 +121,19 @@ class Gift_Card_Fee_CapTest extends TestCase {
 	 *
 	 * @param object $cart Fake cart.
 	 * @param array  $fees [{id, amount, cap?}] in hook order; `cap` = claim callback.
+	 * @param bool   $sort Loop in WC_Cart_Fees::get_fees() order (what WooCommerce does) instead of hook order.
 	 * @return array { total, fees: id => total, fee_taxes: id => tax, vat }
 	 */
-	private function replay( $cart, array $fees ): array {
+	private function replay( $cart, array $fees, bool $sort = false ): array {
 		$pass = new Payment_Fee_Pass();
 		$pass->begin( $cart );
 		foreach ( $fees as $fee_props ) {
 			if ( isset( $fee_props['cap'] ) ) {
 				$pass->claim( $fee_props['id'], $fee_props['cap'] );
 			}
+		}
+		if ( $sort ) {
+			$fees = $this->wc_sorted( $pass, $fees );
 		}
 
 		$items_cents = wc_add_number_precision( $cart->contents_total );
@@ -170,6 +174,17 @@ class Gift_Card_Fee_CapTest extends TestCase {
 			'fee_taxes' => $out_taxes,
 			'vat'       => round( $vat ),
 		);
+	}
+
+	/** WC_Cart_Fees::get_fees(): default comparator through `woocommerce_sort_fees_callback`. */
+	private function wc_sorted( Payment_Fee_Pass $pass, array $fees ): array {
+		uasort(
+			$fees,
+			static function ( $a, $b ) use ( $pass ) {
+				return $pass->sort_fees( $a['amount'] > $b['amount'] ? -1 : 1, (object) $a, (object) $b );
+			}
+		);
+		return $fees;
 	}
 
 	private function vat_cart(): Gift_Card_Fee_Fake_Cart {
@@ -368,6 +383,99 @@ class Gift_Card_Fee_CapTest extends TestCase {
 		$this->assertSame( 0.0, $result['total'] );
 		$this->assertSame( -12000.0, $result['fees']['storedash_gift_card_9'] );
 		$this->assertSame( -3000.0, $result['fees']['storedash_gift_card_7'] );
+	}
+
+	// ── MF-2 (2026-12-24): WooCommerce sorts fees by amount ─────────────
+
+	public function test_wc_sort_credit_is_used_before_a_card_with_a_smaller_provisional_amount() {
+		// Redemption adds the card with what credit left over (3.000), claims its full 10.000.
+		$result = $this->replay(
+			$this->vat_cart(),
+			array(
+				array(
+					'id'     => 'storedash_credit',
+					'amount' => -12000,
+					'cap'    => $this->credit_cap( 12000 ),
+				),
+				array(
+					'id'     => 'storedash_gift_card_7',
+					'amount' => -3000,
+					'cap'    => $this->card_cap( 10000 ),
+				),
+			),
+			true
+		);
+		$this->assertSame( 0.0, $result['total'] );
+		$this->assertSame( array( 'storedash_credit' => -12000.0, 'storedash_gift_card_7' => -3000.0 ), $result['fees'] );
+	}
+
+	public function test_wc_sort_two_cards_are_used_in_apply_order() {
+		$result = $this->replay(
+			$this->vat_cart(),
+			array(
+				array(
+					'id'     => 'storedash_gift_card_9',
+					'amount' => -12000,
+					'cap'    => $this->card_cap( 12000 ),
+				),
+				array(
+					'id'     => 'storedash_gift_card_7',
+					'amount' => -3000,
+					'cap'    => $this->card_cap( 10000 ),
+				),
+			),
+			true
+		);
+		$this->assertSame( array( 'storedash_gift_card_9' => -12000.0, 'storedash_gift_card_7' => -3000.0 ), $result['fees'] );
+	}
+
+	public function test_wc_sort_other_fees_keep_their_order_and_come_before_our_payments() {
+		$fees   = array(
+			array(
+				'id'     => 'storedash_gift_card_7',
+				'amount' => -1000,
+				'cap'    => $this->card_cap( 20000 ),
+			),
+			array(
+				'id'     => 'big_discount',
+				'amount' => -2000,
+			),
+			array(
+				'id'     => 'handling',
+				'amount' => 500,
+			),
+		);
+		$result = $this->replay( $this->vat_cart(), $fees, true );
+		$this->assertSame( array( 'handling', 'big_discount', 'storedash_gift_card_7' ), array_keys( $result['fees'] ) );
+		$this->assertSame( 0.0, $result['total'] );
+	}
+
+	public function test_wc_sort_leaves_carts_without_our_fees_alone() {
+		$pass = new Payment_Fee_Pass();
+		$pass->begin( $this->vat_cart() );
+		$a = (object) array( 'id' => 'a', 'amount' => -1 );
+		$b = (object) array( 'id' => 'b', 'amount' => -2 );
+		$this->assertSame( -1, $pass->sort_fees( -1, $a, $b ) );
+		$this->assertSame( 1, $pass->sort_fees( 1, $a, $b ) );
+	}
+
+	public function test_fee_order_survives_a_later_pass_without_claims_and_restarts_with_new_ones() {
+		$credit = (object) array( 'id' => 'storedash_credit', 'amount' => -12000 );
+		$card   = (object) array( 'id' => 'storedash_gift_card_7', 'amount' => -3000 );
+		$pass   = new Payment_Fee_Pass();
+		$pass->begin( $this->vat_cart() );
+		$pass->claim( 'storedash_credit', $this->credit_cap( 12000 ) );
+		$pass->claim( 'storedash_gift_card_7', $this->card_cap( 10000 ) );
+
+		// Subscriptions recalculates a recurring clone (no claims) before the order's
+		// fee lines are created from the main cart.
+		$pass->begin( $this->vat_cart() );
+		$this->assertLessThan( 0, $pass->sort_fees( 1, $credit, $card ) );
+
+		$pass->begin( $this->vat_cart() );
+		$pass->claim( 'storedash_gift_card_7', $this->card_cap( 10000 ) );
+		$pass->claim( 'storedash_credit', $this->credit_cap( 12000 ) );
+		$this->assertGreaterThan( 0, $pass->sort_fees( -1, $credit, $card ) );
 	}
 
 	public function test_no_pass_running_leaves_taxes_untouched() {

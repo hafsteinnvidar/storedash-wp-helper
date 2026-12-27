@@ -255,6 +255,94 @@ class Refund_Handler_EarnTest extends TestCase {
 		$this->assertEquals( 0.0, $this->ledger->balance( self::KEY ) );
 	}
 
+	// --- CI-9: earned, then the payment is lost ----------------------------
+
+	private function lose_payment( Credit_Test_Order $order ): void {
+		$order->status = 'failed';
+		$this->refunds->on_cancelled( $order );
+	}
+
+	public function test_ci9_failed_after_earning_reverses_and_a_later_payment_earns_once(): void {
+		$order = $this->order( 610, 100.0 );
+		$this->earn( $order );
+
+		$this->lose_payment( $order );
+		$this->assertEquals( 0.0, $this->ledger->balance( self::KEY ) );
+		$this->assertStringContainsString( 'because the order failed', end( $order->notes ) );
+
+		$this->cancel( $order ); // Failed → cancelled: nothing more to take.
+		$this->assertCount( 1, $this->rows_by_prefix( 'reverse_cancel:610:' ) );
+
+		$order->status = 'completed';
+		$this->assertSame( 'earn:610:2', $this->earn( $order )['row']->idem_key );
+		$this->assertNull( $this->earn( $order ) );
+		$this->assertEquals( 10.0, $this->ledger->balance( self::KEY ) );
+	}
+
+	public function test_ci9_declined_checkout_that_never_earned_is_untouched(): void {
+		$order = $this->order( 611, 100.0 );
+
+		$this->lose_payment( $order );
+
+		$this->assertSame( array(), $this->ledger->rows );
+		$this->assertSame( array(), $order->notes );
+		$this->assertSame( '', $order->get_meta( Earn_Handler::META_EARN_CANCELS ) );
+	}
+
+	// --- CI-10: deleted refund ----------------------------------------------
+
+	public function test_ci10_deleting_a_refund_that_changed_credit_adds_a_warning_and_no_ledger_change(): void {
+		$order = $this->order( 620, 100.0 );
+		$this->earn( $order );
+		$this->refund( $order, 801, 50.0 );
+		$rows                       = $this->ledger->rows;
+		$GLOBALS['__test_wc_order'] = $order;
+
+		$this->refunds->on_refund_deleted( 801, 620 ); // wp-admin.
+		$this->assertStringContainsString( 'Refund #801 was deleted', end( $order->notes ) );
+
+		$count = count( $order->notes );
+		$this->refunds->on_rest_refund_deleted( // wc/v3: the object's id is already 0.
+			new WC_Order_Refund( 0 ),
+			null,
+			array(
+				'id'       => '801',
+				'order_id' => '620',
+			)
+		);
+		$this->assertCount( $count + 1, $order->notes );
+		$this->assertEquals( $rows, $this->ledger->rows );
+	}
+
+	public function test_ci10_a_reversal_only_recorded_as_owed_is_warned_about_too(): void {
+		$order = $this->order( 621, 100.0 );
+		$this->earn( $order );
+		$this->ledger->consume(
+			self::KEY,
+			10.0,
+			array(
+				'idem_key' => 'spend:779',
+				'order_id' => 779,
+			)
+		);
+		$this->refund( $order, 802, 50.0 );
+		$this->assertNull( $this->ledger->find_by_idem( 'reverse:802' ) );
+
+		$this->refunds->on_refund_deleted( 802, $order );
+
+		$this->assertStringContainsString( 'Refund #802 was deleted', end( $order->notes ) );
+	}
+
+	public function test_ci10_a_refund_without_credit_effect_gets_no_note(): void {
+		$order = $this->order( 622, 100.0 );
+		$this->refund( $order, 803, 50.0 ); // Never earned, no credit spent.
+
+		$this->refunds->on_refund_deleted( 803, $order );
+		$this->refunds->on_refund_deleted( 803, new WC_Order_Refund( 5 ) );
+
+		$this->assertSame( array(), $order->notes );
+	}
+
 	public function test_ci32_order_that_never_earned_is_untouched(): void {
 		$order = $this->order( 605, 100.0 );
 

@@ -290,4 +290,62 @@ class Zero_Total_Item_ReturnTest extends TestCase {
 
 		$this->assertCount( $before, $this->ledger->rows, 'no release + re-spend against the old spend' );
 	}
+
+	// --- CI-23: rounding remainder -----------------------------------------
+
+	public function test_ci23_items_returned_one_by_one_give_back_exactly_what_was_spent(): void {
+		foreach ( array( 'three lines' => array(), 'plus a free line the customer keeps' => array( 4 => array( 0, 1 ) ) ) as $why => $extra ) {
+			$this->setUp();
+			$order = $this->coupon_order( 92, $extra );
+
+			$this->return_items( $order, 920, array( 1 => 1 ) );
+			$this->return_items( $order, 921, array( 2 => 1 ) );
+			$this->assertSame( '0', $order->get_meta( Spend_Handler::META_RELEASED ), $why );
+			$this->return_items( $order, 922, array( 3 => 1 ) );
+
+			$this->assertSame( 2500.0, $this->ledger->balance_for_user( 5 ), $why );
+			$this->assertSame( '1', $order->get_meta( Spend_Handler::META_RELEASED ), $why );
+			$caps = array();
+			foreach ( array( 920, 921, 922 ) as $id ) {
+				$caps[] = json_decode( $this->ledger->find_by_idem( 'release_refund:' . $id )->meta, true )['cap'];
+			}
+			$this->assertEquals( array( 833, 834, 833 ), $caps, $why );
+		}
+	}
+
+	public function test_ci23_returns_made_while_the_setting_was_off_stay_withheld(): void {
+		$order = $this->three_items();
+		$GLOBALS['__seo_options'][ Settings::OPTION ]['refund_credit_as_credit'] = false;
+		$this->return_items( $order, 900, array( 1 => 1 ) );
+		$this->return_items( $order, 901, array( 2 => 1 ) );
+		$GLOBALS['__seo_options'][ Settings::OPTION ]['refund_credit_as_credit'] = true;
+
+		$this->return_items( $order, 902, array( 3 => 1 ) );
+
+		$this->assertSame( 1000.0, $this->ledger->balance_for_user( 5 ) );
+	}
+
+	/** Three lines of 1000, 2,500 after a coupon, all paid with credit. */
+	private function coupon_order( int $id, array $extra ): Spend_Test_Order {
+		$this->ledger->add_credit(
+			array(
+				'customer_key' => self::KEY,
+				'user_id'      => 5,
+				'idem_key'     => 'earn:seed' . $id,
+				'amount'       => 2500,
+			)
+		);
+		$order              = new Spend_Test_Order();
+		$order->id          = $id;
+		$order->customer_id = 5;
+		$order->status      = 'processing';
+		$order->total       = 0.0;
+		$order->handler     = $this->handler;
+		$order->fees        = array( 99 => new GC_Test_Item( -2500, 1, array( Spend_Handler::FEE_ITEM_META => '1' ) ) );
+		foreach ( array( 1 => array( 1000, 1 ), 2 => array( 1000, 1 ), 3 => array( 1000, 1 ) ) + $extra as $item_id => $line ) {
+			$order->lines[ $item_id ] = new GC_Test_Item( $line[0], $line[1] );
+		}
+		$this->handler->on_classic_order_processed( $id, array(), $order );
+		return $order;
+	}
 }

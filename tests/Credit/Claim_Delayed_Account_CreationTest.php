@@ -12,6 +12,10 @@
  * For that source the claim request now waits for the end of the PHP request,
  * when the order just placed belongs to the account.
  *
+ * Linking changes no status, so the order just placed also runs through the
+ * normal earn at that point: its status hooks already ran while it was a guest
+ * order (audit 2026-12-24 CI-16).
+ *
  * @package StoreDash\Tests\Credit
  */
 
@@ -32,6 +36,10 @@ class Claim_Delayed_Account_CreationTest extends TestCase {
 
 	/** @var Claim_Test_Service */
 	private $service;
+	/** @var Memory_Ledger */
+	private $ledger;
+	/** @var Claim_Test_Earn_Handler */
+	private $earn;
 
 	protected function setUp(): void {
 		$GLOBALS['__test_price_decimals']                        = 0;
@@ -53,8 +61,9 @@ class Claim_Delayed_Account_CreationTest extends TestCase {
 			return false;
 		};
 
-		$earn          = new Claim_Test_Earn_Handler(
-			new Memory_Ledger(),
+		$this->ledger  = new Memory_Ledger();
+		$this->earn    = new Claim_Test_Earn_Handler(
+			$this->ledger,
 			new Credit_Test_Rules(
 				array(
 					array(
@@ -70,7 +79,7 @@ class Claim_Delayed_Account_CreationTest extends TestCase {
 			),
 			new Credit_Test_Eligibility()
 		);
-		$this->service = new Claim_Test_Service( $earn );
+		$this->service = new Claim_Test_Service( $this->earn );
 
 		$this->service->clock              = strtotime( '2026-12-02 15:00:00 UTC' );
 		$this->service->users[ self::UID ] = (object) array(
@@ -85,7 +94,8 @@ class Claim_Delayed_Account_CreationTest extends TestCase {
 		unset(
 			$GLOBALS['__seo_options'][ Settings::OPTION ],
 			$GLOBALS['__seo_options'][ Settings::ENABLED_AT_OPTION ],
-			$GLOBALS['sd_test_user_lookup']
+			$GLOBALS['sd_test_user_lookup'],
+			$GLOBALS['__test_wc_order']
 		);
 	}
 
@@ -116,7 +126,8 @@ class Claim_Delayed_Account_CreationTest extends TestCase {
 
 	/** End of the request: WooCommerce has linked the order, then `shutdown` runs. */
 	private function finish_request( Claim_Test_Order $linked ): void {
-		$linked->customer_id = self::UID;
+		$linked->customer_id        = self::UID;
+		$GLOBALS['__test_wc_order'] = $linked; // What Earn_Handler::on_status() loads.
 		foreach ( $this->service->deferred as $callback ) {
 			$callback();
 		}
@@ -189,5 +200,85 @@ class Claim_Delayed_Account_CreationTest extends TestCase {
 		$this->finish_request( $order );
 
 		$this->assertSame( array(), $this->service->sent );
+	}
+
+	// ----- The order just placed earns (CI-16) ----------------------------
+
+	/** Place an order in `$status`, create the account from the confirmation page, finish the request. */
+	private function create_account_after( string $status, string $created = '2026-12-02 14:58:00' ): Claim_Test_Order {
+		$order                 = $this->guest_order( 301, 5000, $status, $created );
+		$this->service->orders = array( $order );
+		$this->assertNull( $this->earn->maybe_earn( $order, Settings::get() ), 'control: the status hook ran while it was a guest order' );
+
+		$this->service->on_created_customer( self::UID, $this->delayed() );
+		$this->assertSame( array(), $this->ledger->rows, 'nothing before WooCommerce links the order' );
+		$this->finish_request( $order );
+		return $order;
+	}
+
+	public function earn_settings(): array {
+		return array(
+			'earn on processing'             => array( 'processing', true ),
+			'earn on completed'              => array( 'completed', true ),
+			'earn on processing, claims off' => array( 'processing', false ),
+			'earn on completed, claims off'  => array( 'completed', false ),
+		);
+	}
+
+	/**
+	 * @dataProvider earn_settings
+	 */
+	public function test_an_already_completed_order_earns_once_when_it_is_linked( string $earn_on, bool $claims ): void {
+		$GLOBALS['__seo_options'][ Settings::OPTION ]['earn_on_status']    = $earn_on;
+		$GLOBALS['__seo_options'][ Settings::OPTION ]['claim_past_orders'] = $claims;
+
+		$order = $this->create_account_after( 'completed' );
+
+		$this->assertSame( array( array( 'earned', 'earn:301' ) ), $this->earn->events, 'a normal earn, so the shopper gets the normal email' );
+		$this->assertSame( 500.0, $this->ledger->balance_for_user( self::UID ) );
+
+		$this->earn->on_status( $order->get_id() );
+		$this->assertCount( 1, $this->ledger->rows, 'a later status hook does not earn again' );
+		$this->assertCount( 1, $this->earn->events );
+	}
+
+	public function test_a_processing_order_earns_only_when_processing_is_the_earn_status(): void {
+		$this->create_account_after( 'processing' );
+		$this->assertSame( array( array( 'earned', 'earn:301' ) ), $this->earn->events );
+	}
+
+	public function test_a_processing_order_waits_for_completion_under_the_completed_setting(): void {
+		$GLOBALS['__seo_options'][ Settings::OPTION ]['earn_on_status'] = 'completed';
+
+		$order = $this->create_account_after( 'processing' );
+		$this->assertSame( array(), $this->ledger->rows );
+
+		$order->status = 'completed';
+		$this->earn->on_status( $order->get_id() );
+		$this->assertSame( array( array( 'earned', 'earn:301' ) ), $this->earn->events );
+	}
+
+	public function test_nothing_is_earned_with_credit_off_or_for_an_order_from_before_it_was_on(): void {
+		$this->create_account_after( 'completed', '2026-11-20 10:00:00' );
+		$this->assertSame( array(), $this->ledger->rows, 'before the enabled-at date' );
+
+		$GLOBALS['__seo_options'][ Settings::OPTION ]['enabled'] = false;
+		$this->service->deferred                                 = array();
+		$this->create_account_after( 'completed' );
+		$this->assertSame( array(), $this->ledger->rows, 'credit off' );
+	}
+
+	public function test_a_failing_earn_does_not_stop_the_claim_email(): void {
+		$past                       = $this->guest_order( 300, 1000, 'completed', '2026-06-01 10:00:00' );
+		$order                      = $this->just_placed();
+		$this->service->orders      = array( $past, $order );
+		$this->earn->throw_on_event = true;
+		StoreDash_Helpers::$logs    = array();
+
+		$this->service->on_created_customer( self::UID, $this->delayed() );
+		$this->finish_request( $order );
+
+		$this->assertCount( 1, StoreDash_Helpers::$logs );
+		$this->assertCount( 1, $this->service->sent, 'the older order is still emailed' );
 	}
 }

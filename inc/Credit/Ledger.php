@@ -126,6 +126,8 @@ class Ledger {
 	/**
 	 * Spendable balance for a customer.
 	 *
+	 * @internal Tests only; use open_summary() / open_summary_for_user().
+	 *
 	 * @param string $customer_key Customer key.
 	 * @return float
 	 */
@@ -138,6 +140,8 @@ class Ledger {
 
 	/**
 	 * Soonest-expiring open credit for a customer.
+	 *
+	 * @internal Tests only; use open_summary() / open_summary_for_user().
 	 *
 	 * @param string $customer_key Customer key.
 	 * @return array|null { amount: float, at: string (UTC MySQL) } or null.
@@ -465,6 +469,12 @@ class Ledger {
 
 			if ( ! Money::gte( $available, $amount ) ) {
 				$this->db_rollback();
+				// A call with the same key may have committed while this one waited
+				// for the lock: its row is the answer, not "insufficient" (CI-22).
+				$existing = $this->db_find_by_idem( $args['idem_key'] );
+				if ( $existing ) {
+					return $this->result( $existing, $this->affected_from_meta( $existing ), false );
+				}
 				return new WP_Error(
 					'storedash_credit_insufficient',
 					'Insufficient rewards credit',
@@ -493,6 +503,140 @@ class Ledger {
 				$this->db_rollback();
 				$existing = $this->db_find_by_idem( $args['idem_key'] );
 				return $existing ? $this->result( $existing, $this->affected_from_meta( $existing ), false ) : new WP_Error( 'storedash_credit_db', 'Failed to insert ledger row' );
+			}
+
+			$this->db_commit();
+			return $this->result( $this->db_get( $id ), $affected, true );
+		} catch ( \Throwable $e ) {
+			$this->db_rollback();
+			return new WP_Error( 'storedash_credit_db', $e->getMessage() );
+		}
+	}
+
+	/**
+	 * Return part of a spend as a fresh credit-holding row (money refund of an
+	 * order part-paid with credit).
+	 *
+	 * Credit whose earning order was refunded / cancelled while it was spent
+	 * here (`clawback_owed` on the earn row) is kept instead of handed back, as
+	 * release_order() does (audit 2026-12-24 CI-13). The new row holds the rest
+	 * and is written even when nothing is left (amount and remaining 0), so a
+	 * replay never settles the same debt twice.
+	 *
+	 * Which earn rows the refund covers is recorded on all three sides:
+	 * - new row:   `gross` (what the refund covered, before debt), `from` (earn
+	 *              row id → credit this row holds for it), `clawed_on_release`
+	 *              (earn row id → debt settled);
+	 * - spend row: `refund_credited` (earn row id → gross already returned), so
+	 *              neither a later refund nor a release counts it again;
+	 * - earn row:  `refund_credit_rows` (ids of the new rows), so reverse_earn()
+	 *              can take the credit back from there.
+	 *
+	 * @param int   $spend_id Spend row id.
+	 * @param float $gross    Credit the refund covers, before any debt (> 0).
+	 * @param array $args     As add_credit(); amount and type are set here.
+	 * @return array|WP_Error|null { row, affected, created }; null when the spend was already released.
+	 */
+	public function refund_spend_as_credit( int $spend_id, float $gross, array $args ) {
+		$gross = round( $gross, 4 );
+		if ( empty( $args['customer_key'] ) || empty( $args['idem_key'] ) ) {
+			return new WP_Error( 'storedash_credit_invalid', 'customer_key and idem_key are required' );
+		}
+		if ( $gross <= 0 ) {
+			return new WP_Error( 'storedash_credit_invalid_amount', 'Amount must be greater than zero' );
+		}
+
+		$existing = $this->db_find_by_idem( $args['idem_key'] );
+		if ( $existing ) {
+			return $this->result( $existing, array(), false );
+		}
+
+		$this->db_begin();
+		try {
+			// Same lock order as release_order(): the spend, then its earn rows.
+			$spend      = $this->db_get( $spend_id, true );
+			$spend_meta = $spend ? $this->decode_meta( $spend ) : array();
+			if ( ! empty( $spend_meta['released'] ) ) {
+				$this->db_rollback();
+				return null;
+			}
+
+			$returned  = $this->amount_map( $spend_meta, 'partial_restored' );
+			$credited  = $this->amount_map( $spend_meta, 'refund_credited' );
+			$earns     = array();
+			$available = array();
+			foreach ( $this->amount_map( $spend_meta, 'allocated' ) as $row_id => $taken ) {
+				$left = round( $taken - ( $returned[ $row_id ] ?? 0.0 ) - ( $credited[ $row_id ] ?? 0.0 ), 4 );
+				if ( $left <= Money::EPSILON ) {
+					continue; // All of it is back already.
+				}
+				$earn = $this->db_get( $row_id, true );
+				if ( $earn ) {
+					$earns[ $row_id ]     = $earn;
+					$available[ $row_id ] = $left;
+				}
+			}
+
+			// Debt first, then hand back the rest in the order it was spent.
+			$left   = $gross;
+			$clawed = array();
+			$from   = array();
+			foreach ( $earns as $row_id => $earn ) {
+				$owed = (float) ( $this->decode_meta( $earn )['clawback_owed'] ?? 0 );
+				$net  = round( min( $owed, $available[ $row_id ], $left ), 4 );
+				if ( $net > Money::EPSILON ) {
+					$clawed[ $row_id ]    = $net;
+					$available[ $row_id ] = round( $available[ $row_id ] - $net, 4 );
+					$left                 = round( $left - $net, 4 );
+				}
+			}
+			$net_credit = $left > Money::EPSILON ? $left : 0.0;
+			foreach ( $available as $row_id => $can_return ) {
+				$part = round( min( $can_return, $left ), 4 );
+				if ( $part > Money::EPSILON ) {
+					$from[ $row_id ] = $part;
+					$left            = round( $left - $part, 4 );
+				}
+			}
+
+			$meta          = isset( $args['meta'] ) && is_array( $args['meta'] ) ? $args['meta'] : array();
+			$meta['gross'] = $gross;
+			if ( ! empty( $from ) ) {
+				$meta['from'] = $from;
+			}
+			if ( ! empty( $clawed ) ) {
+				$meta['clawed_on_release'] = $clawed;
+			}
+			$args['meta'] = $meta;
+
+			$id = $this->db_insert( $this->new_row( $args, self::TYPE_REVERSE, $net_credit, $net_credit ) );
+			if ( ! $id ) {
+				$this->db_rollback();
+				$existing = $this->db_find_by_idem( $args['idem_key'] );
+				return $existing ? $this->result( $existing, array(), false ) : new WP_Error( 'storedash_credit_db', 'Failed to insert ledger row' );
+			}
+
+			$affected = array();
+			foreach ( $earns as $row_id => $earn ) {
+				$covered = round( ( $clawed[ $row_id ] ?? 0.0 ) + ( $from[ $row_id ] ?? 0.0 ), 4 );
+				if ( $covered <= 0 ) {
+					continue;
+				}
+				$credited[ $row_id ] = round( ( $credited[ $row_id ] ?? 0.0 ) + $covered, 4 );
+				$earn_meta           = $this->decode_meta( $earn );
+				if ( isset( $clawed[ $row_id ] ) ) {
+					$earn_meta['clawback_owed'] = round( (float) $earn_meta['clawback_owed'] - $clawed[ $row_id ], 4 );
+				}
+				if ( isset( $from[ $row_id ] ) ) {
+					$earn_meta['refund_credit_rows']   = isset( $earn_meta['refund_credit_rows'] ) && is_array( $earn_meta['refund_credit_rows'] ) ? $earn_meta['refund_credit_rows'] : array();
+					$earn_meta['refund_credit_rows'][] = $id;
+				}
+				$revision   = $this->db_update_meta( $row_id, $earn_meta );
+				$affected[] = $this->affected_entry( $row_id, (float) $earn->remaining, $revision );
+			}
+			if ( ! empty( $affected ) ) {
+				$spend_meta['refund_credited'] = $credited;
+				$this->db_update_meta( $spend_id, $spend_meta );
 			}
 
 			$this->db_commit();
@@ -567,6 +711,8 @@ class Ledger {
 					$before[ (int) $id ] = (float) $amt;
 				}
 			}
+			// Returned as refund credit already (refund_spend_as_credit()).
+			$credited = $this->amount_map( $spend_meta, 'refund_credited' );
 			$affected = array();
 			$restored = 0.0;
 			$per_row  = array();
@@ -579,9 +725,9 @@ class Ledger {
 				if ( null !== $cap_left && $cap_left <= Money::EPSILON ) {
 					break;
 				}
-				$held = round( (float) $taken - ( $before[ (int) $row_id ] ?? 0.0 ), 4 );
+				$held = round( (float) $taken - ( $before[ (int) $row_id ] ?? 0.0 ) - ( $credited[ (int) $row_id ] ?? 0.0 ), 4 );
 				if ( $held <= Money::EPSILON ) {
-					continue; // Already given back by an earlier partial release.
+					continue; // Already given back by an earlier partial release or refund.
 				}
 				$earn = $this->db_get( (int) $row_id, true );
 				if ( ! $earn ) {
@@ -621,11 +767,11 @@ class Ledger {
 			foreach ( $per_row as $id => $give ) {
 				$after[ $id ] = round( ( $after[ $id ] ?? 0.0 ) + $give, 4 );
 			}
-			$final = ! $partial || round( array_sum( $allocation ) - array_sum( $after ), 4 ) <= Money::EPSILON;
+			$final = ! $partial || round( array_sum( $allocation ) - array_sum( $after ) - array_sum( $credited ), 4 ) <= Money::EPSILON;
 
 			$meta = array(
 				'released_spend_id' => (int) $spend->id,
-				'allocated'         => ( null === $cap && empty( $before ) ) ? $allocation : $per_row,
+				'allocated'         => ( null === $cap && empty( $before ) && empty( $credited ) ) ? $allocation : $per_row,
 				'restored'          => $restored,
 			);
 			if ( null !== $cap ) {
@@ -680,7 +826,11 @@ class Ledger {
 	 * Claw back part of an earned row (refund).
 	 *
 	 * Decrements the earn row's `remaining` (capped at what is left) and writes a
-	 * negative `reverse` row.
+	 * negative `reverse` row. Credit that was spent and came back through a refund
+	 * sits in another row (refund_spend_as_credit()): what the earn row cannot
+	 * cover is taken from there, up to the part that row holds for this earn
+	 * (audit 2026-12-24 CI-13). Such a row is lowered in the same transaction and
+	 * listed in `allocated`; meta `earn_id` always names the earn reversed.
 	 *
 	 * What could not be taken because it was already spent is remembered on the
 	 * earn row (meta `clawback_owed`, a target capped at what was never
@@ -707,12 +857,28 @@ class Ledger {
 				$this->db_rollback();
 				return null;
 			}
-			if ( ! empty( $earn->expires_at ) && $earn->expires_at <= $this->now() ) {
-				// Expired (maybe not swept yet): worthless, nothing to claw back (CI-7).
+			$earn_meta = $this->decode_meta( $earn );
+			if ( isset( $earn_meta['clawback_keys'] ) && is_array( $earn_meta['clawback_keys'] ) && array_key_exists( $idem_key, $earn_meta['clawback_keys'] ) ) {
+				// Replay of a claw-back that found nothing to take: its debt is on
+				// record, and may since have been settled. Never take it again. (A row
+				// exists only when the same call just committed in parallel.)
 				$this->db_rollback();
-				return null;
+				$existing = $this->db_find_by_idem( $idem_key );
+				return $existing ? $this->result( $existing, $this->affected_from_meta( $existing ), false ) : null;
 			}
-			$take      = round( min( (float) $earn->remaining, max( 0.0, $amount ) ), 4 );
+			$amount    = round( max( 0.0, $amount ), 4 );
+			$expired   = ! empty( $earn->expires_at ) && $earn->expires_at <= $this->now();
+			$from_earn = $expired ? 0.0 : round( min( (float) $earn->remaining, $amount ), 4 );
+			$replaced  = $this->take_from_refund_credit( $earn_row_id, $earn_meta, round( $amount - $from_earn, 4 ) );
+			$take      = round( $from_earn + array_sum( $replaced['taken'] ), 4 );
+			if ( $expired ) {
+				if ( $take <= 0 ) {
+					// Expired (maybe not swept yet): worthless, nothing to claw back (CI-7).
+					$this->db_rollback();
+					return null;
+				}
+				$amount = $take; // No debt on expired credit.
+			}
 			$earn_meta = $this->clawback_meta( $earn, $idem_key, $amount, $take );
 			if ( $take <= 0 ) {
 				if ( null === $earn_meta ) {
@@ -724,8 +890,10 @@ class Ledger {
 				return null;
 			}
 
-			$new_remaining = round( (float) $earn->remaining - $take, 4 );
+			$new_remaining = round( (float) $earn->remaining - $from_earn, 4 );
 			$revision      = $this->db_update_remaining_meta( $earn_row_id, $new_remaining, $earn_meta );
+			$allocated     = ( $from_earn > 0 ? array( $earn_row_id => $from_earn ) : array() ) + $replaced['taken'];
+			$affected      = array_merge( array( $this->affected_entry( $earn_row_id, $new_remaining, $revision ) ), $replaced['affected'] );
 
 			$row_args = array(
 				'customer_key' => $earn->customer_key,
@@ -735,7 +903,10 @@ class Ledger {
 				'rule_id'      => $earn->rule_id,
 				'idem_key'     => $idem_key,
 				'note'         => $args['note'] ?? null,
-				'meta'         => array( 'allocated' => array( $earn_row_id => $take ) ),
+				'meta'         => array(
+					'allocated' => $allocated,
+					'earn_id'   => $earn_row_id,
+				),
 			);
 
 			$id = $this->db_insert( $this->new_row( $row_args, self::TYPE_REVERSE, -$take, null ) );
@@ -746,15 +917,52 @@ class Ledger {
 			}
 
 			$this->db_commit();
-			return $this->result(
-				$this->db_get( $id ),
-				array( $this->affected_entry( $earn_row_id, $new_remaining, $revision ) ),
-				true
-			);
+			return $this->result( $this->db_get( $id ), $affected, true );
 		} catch ( \Throwable $e ) {
 			$this->db_rollback();
 			return new WP_Error( 'storedash_credit_db', $e->getMessage() );
 		}
+	}
+
+	/**
+	 * Take a claw-back from the refund credit rows that hold an earn row's
+	 * credit now. Runs inside reverse_earn()'s transaction, earn row locked.
+	 *
+	 * @param int   $earn_row_id Earn row id.
+	 * @param array $earn_meta   Its meta (`refund_credit_rows`; absent = none).
+	 * @param float $amount      Most to take.
+	 * @return array { taken: row id => amount, affected: array[] }
+	 */
+	private function take_from_refund_credit( int $earn_row_id, array $earn_meta, float $amount ): array {
+		$out = array(
+			'taken'    => array(),
+			'affected' => array(),
+		);
+		$ids = isset( $earn_meta['refund_credit_rows'] ) && is_array( $earn_meta['refund_credit_rows'] ) ? $earn_meta['refund_credit_rows'] : array();
+		foreach ( $ids as $row_id ) {
+			if ( $amount <= Money::EPSILON ) {
+				break;
+			}
+			$row_id = (int) $row_id;
+			$row    = $this->db_get( $row_id, true );
+			if ( ! $row || null === $row->remaining || ( ! empty( $row->expires_at ) && $row->expires_at <= $this->now() ) ) {
+				continue;
+			}
+			$meta = $this->decode_meta( $row );
+			$from = $this->amount_map( $meta, 'from' );
+			$take = round( min( $from[ $earn_row_id ] ?? 0.0, (float) $row->remaining, $amount ), 4 );
+			if ( $take <= Money::EPSILON ) {
+				continue;
+			}
+			$from[ $earn_row_id ]    = round( $from[ $earn_row_id ] - $take, 4 );
+			$meta['from']            = $from;
+			$new_remaining           = round( (float) $row->remaining - $take, 4 );
+			$revision                = $this->db_update_remaining_meta( $row_id, $new_remaining, $meta );
+			$out['taken'][ $row_id ] = $take;
+			$out['affected'][]       = $this->affected_entry( $row_id, $new_remaining, $revision );
+			$amount                  = round( $amount - $take, 4 );
+		}
+		return $out;
 	}
 
 	/**
@@ -983,6 +1191,23 @@ class Ledger {
 	}
 
 	/**
+	 * A row id => amount map out of decoded row meta (empty when absent).
+	 *
+	 * @param array  $meta Decoded meta.
+	 * @param string $key  Meta key.
+	 * @return array
+	 */
+	private function amount_map( array $meta, string $key ): array {
+		$out = array();
+		if ( isset( $meta[ $key ] ) && is_array( $meta[ $key ] ) ) {
+			foreach ( $meta[ $key ] as $id => $amount ) {
+				$out[ (int) $id ] = (float) $amount;
+			}
+		}
+		return $out;
+	}
+
+	/**
 	 * Earn row meta after a claw-back request, or null when nothing changes.
 	 *
 	 * @param object $earn     Locked earn row.
@@ -992,11 +1217,8 @@ class Ledger {
 	 * @return array|null
 	 */
 	protected function clawback_meta( $earn, string $idem_key, float $amount, float $take ): ?array {
-		$meta = $this->decode_meta( $earn );
-		$keys = isset( $meta['clawback_keys'] ) && is_array( $meta['clawback_keys'] ) ? $meta['clawback_keys'] : array();
-		if ( array_key_exists( $idem_key, $keys ) ) {
-			return $take > 0 ? $meta : null;
-		}
+		$meta     = $this->decode_meta( $earn );
+		$keys     = isset( $meta['clawback_keys'] ) && is_array( $meta['clawback_keys'] ) ? $meta['clawback_keys'] : array();
 		$reversed = round( (float) ( $meta['reversed_total'] ?? 0 ), 4 );
 		$owed     = round( (float) ( $meta['clawback_owed'] ?? 0 ), 4 );
 		$short    = round( max( 0.0, $amount ) - $take, 4 );
@@ -1274,6 +1496,8 @@ class Ledger {
 
 	/**
 	 * Sum of open credit for a customer.
+	 *
+	 * @internal Only balance() reads it, and that is tests only.
 	 *
 	 * @param string $customer_key Customer key.
 	 * @param string $now          UTC MySQL datetime.
@@ -1570,34 +1794,40 @@ class Ledger {
 	}
 
 	/**
-	 * Sum of positive `reverse` rows (refund returned as credit) for an order.
+	 * Credit an order's refunds returned as credit, before any debt that was
+	 * settled from it (row meta `gross`; older rows without it: the amount).
 	 *
 	 * @param int $order_id Order id.
 	 * @return float
 	 */
 	public function refunded_as_credit_total( int $order_id ): float {
-		return $this->db_sum_refund_credit( $order_id );
+		$total = 0.0;
+		foreach ( $this->db_refund_credit_rows( $order_id ) as $row ) {
+			$meta   = $this->decode_meta( $row );
+			$total += (float) ( $meta['gross'] ?? $row->amount );
+		}
+		return round( $total, 4 );
 	}
 
 	/**
-	 * Storage for refunded_as_credit_total().
+	 * Refund-as-credit rows of an order.
 	 *
 	 * @param int $order_id Order id.
-	 * @return float
+	 * @return object[]
 	 */
-	protected function db_sum_refund_credit( int $order_id ): float {
+	protected function db_refund_credit_rows( int $order_id ): array {
 		global $wpdb;
-		$sum = $wpdb->get_var(
+		$rows = $wpdb->get_results(
 			$wpdb->prepare(
 				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- table name is $wpdb->prefix + literal.
-				"SELECT COALESCE(SUM(amount), 0) FROM {$this->table}
+				"SELECT * FROM {$this->table}
 				WHERE order_id = %d AND type = %s AND remaining IS NOT NULL AND idem_key LIKE %s",
 				$order_id,
 				self::TYPE_REVERSE,
 				'refund_credit:%'
 			)
 		);
-		return (float) $sum;
+		return is_array( $rows ) ? $rows : array();
 	}
 
 	/**

@@ -96,7 +96,7 @@ class Account_Prompt {
 		}
 		?>
 		<p class="form-row form-row-wide storedash-credit-account-hint">
-			<small><?php esc_html_e( 'You earn rewards credit on this order. Create an account below to use it on your next purchase.', 'storedash' ); ?></small>
+			<small><?php esc_html_e( 'Create an account below to earn rewards credit on eligible purchases.', 'storedash' ); ?></small>
 		</p>
 		<?php
 	}

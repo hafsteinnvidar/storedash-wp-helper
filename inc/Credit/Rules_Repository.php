@@ -97,11 +97,12 @@ class Rules_Repository {
 	/**
 	 * Replace every rule with the given set (full sync).
 	 *
-	 * All or nothing: if any insert fails the transaction is rolled back, so
-	 * the previous rule set stays in place (audit 2026-11-30 CI-6).
+	 * All or nothing: if the delete, any insert or the commit fails the
+	 * transaction is rolled back, so the previous rule set stays in place
+	 * (audit 2026-11-30 CI-6, 2026-12-24 CI-19).
 	 *
 	 * @param array $rules Raw rule payloads.
-	 * @return int|\WP_Error Number of rules stored, or WP_Error when an insert failed.
+	 * @return int|\WP_Error Number of rules stored, or WP_Error when a write failed.
 	 */
 	public function replace_all( array $rules ) {
 		global $wpdb;
@@ -111,7 +112,10 @@ class Rules_Repository {
 
 		$wpdb->query( 'START TRANSACTION' );
 		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- table name is $wpdb->prefix + literal.
-		$wpdb->query( "DELETE FROM {$table}" );
+		if ( false === $wpdb->query( "DELETE FROM {$table}" ) ) {
+			// Strict: 0 is a normal delete on an empty table.
+			return $this->replace_failed( 'delete' );
+		}
 
 		foreach ( $rules as $raw ) {
 			if ( ! is_array( $raw ) ) {
@@ -149,8 +153,24 @@ class Rules_Repository {
 			++$count;
 		}
 
-		$wpdb->query( 'COMMIT' );
+		if ( false === $wpdb->query( 'COMMIT' ) ) {
+			return $this->replace_failed( 'commit' );
+		}
 		return $count;
+	}
+
+	/**
+	 * Roll back a replace whose delete or commit failed.
+	 *
+	 * @param string $step delete|commit.
+	 * @return \WP_Error
+	 */
+	private function replace_failed( string $step ) {
+		global $wpdb;
+		$db_error = $wpdb->last_error; // Read before ROLLBACK clears it.
+		$wpdb->query( 'ROLLBACK' );
+		\StoreDash_Helpers::log_message( 'Rewards credit rules ' . $step . ' failed: ' . $db_error, 'error' );
+		return new \WP_Error( 'storedash_credit_rules_failed', 'Rewards credit rules could not be saved; the previous rules were kept' );
 	}
 
 	/**
