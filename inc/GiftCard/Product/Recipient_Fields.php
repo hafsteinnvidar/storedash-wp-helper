@@ -357,7 +357,7 @@ class Recipient_Fields {
 	 * @param array                  $values        Cart item.
 	 * @param \WC_Order              $order         Order.
 	 */
-	public function order_item_meta( $item, $cart_item_key, $values, $order ): void {
+	public function order_item_meta( $item, $cart_item_key = '', $values = array(), $order = null ): void {
 		if ( empty( $values[ self::KEY ] ) || ! is_array( $values[ self::KEY ] ) ) {
 			return;
 		}

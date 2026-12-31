@@ -416,4 +416,9 @@ class Gift_Card_LogicTest extends TestCase {
 			( new Memory_Rate_Limiter() )->limits()
 		);
 	}
+
+	public function test_order_line_hook_needs_only_the_item(): void {
+		$method = new \ReflectionMethod( Recipient_Fields::class, 'order_item_meta' );
+		$this->assertSame( 1, $method->getNumberOfRequiredParameters() );
+	}
 }

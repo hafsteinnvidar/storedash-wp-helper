@@ -104,6 +104,13 @@ class Backorder_Line_MarkerTest extends TestCase {
 		$this->assertCount( 1, StoreDash_Helpers::$logs );
 	}
 
+	public function test_missing_hook_arguments_do_not_stop_the_checkout(): void {
+		$item = new Backorder_Test_Line( new Backorder_Test_Product( 10, 0, 'yes' ), 1 );
+		StoreDash_Backorder_Line_Marker::instance()->mark_line( $item );
+		$this->assertSame( array(), $item->meta );
+		$this->assertCount( 0, StoreDash_Helpers::$logs );
+	}
+
 	public function test_the_mark_is_hidden_in_the_order_screen(): void {
 		$keys = StoreDash_Backorder_Line_Marker::instance()->hide_in_admin( array( '_qty' ) );
 		$this->assertSame( array( '_qty', '_storedash_backordered' ), $keys );

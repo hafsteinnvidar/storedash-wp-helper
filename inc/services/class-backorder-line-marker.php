@@ -59,13 +59,15 @@ class StoreDash_Backorder_Line_Marker {
 	 * Store the backordered quantity on a new order line.
 	 *
 	 * Must never stop a checkout: any failure only means the line has no mark.
+	 * The defaults are part of that: a plugin firing the hook with fewer arguments
+	 * would otherwise cause a fatal error before the try block.
 	 *
 	 * @param WC_Order_Item_Product $item          Order line being created.
 	 * @param string                $cart_item_key Cart item key.
 	 * @param array                 $values        Cart item.
 	 * @param WC_Order              $order         Order being created.
 	 */
-	public function mark_line( $item, $cart_item_key, $values, $order ): void {
+	public function mark_line( $item, $cart_item_key = '', $values = array(), $order = null ): void {
 		try {
 			// Subscriptions copy their line meta to every renewal, which would
 			// report an old backorder as a new one.

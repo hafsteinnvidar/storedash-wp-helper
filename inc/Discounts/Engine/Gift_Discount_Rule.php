@@ -402,7 +402,7 @@ class Gift_Discount_Rule {
 	 * @param string                 $cart_item_key Cart key.
 	 * @param array                  $values        Cart line.
 	 */
-	public function tag_order_line( $item, $cart_item_key, $values ) {
+	public function tag_order_line( $item, $cart_item_key = '', $values = array() ) {
 		if ( isset( $values['storedash_gift_rule_id'] ) && is_object( $item ) && method_exists( $item, 'add_meta_data' ) ) {
 			$item->add_meta_data( '_storedash_gift_rule_id', (int) $values['storedash_gift_rule_id'], true );
 		}

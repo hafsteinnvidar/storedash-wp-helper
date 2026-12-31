@@ -374,4 +374,9 @@ class Gift_Discount_RuleTest extends TestCase {
 
 		$this->assertNull( $this->engine->product_offer( new Gift_Test_Product( 1 ) ) );
 	}
+
+	public function test_order_line_hook_needs_only_the_item(): void {
+		$method = new \ReflectionMethod( Gift_Discount_Rule::class, 'tag_order_line' );
+		$this->assertSame( 1, $method->getNumberOfRequiredParameters() );
+	}
 }
