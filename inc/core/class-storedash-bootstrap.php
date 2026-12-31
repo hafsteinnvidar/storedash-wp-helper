@@ -376,6 +376,11 @@ class StoreDash_Bootstrap {
 		// Custom order statuses
 		require_once STOREDASH_PATH . 'inc/services/class-custom-order-statuses.php';
 
+		// Marks order lines that were on backorder at checkout (plain "Allow" too),
+		// for Storedash's "Order with backorder" email.
+		require_once STOREDASH_PATH . 'inc/services/class-backorder-line-marker.php';
+		StoreDash_Backorder_Line_Marker::instance();
+
 		// Custom product statuses: widens the wc/v3 products status filters and
 		// backs the /storedash/v1/statuses catalogue. Self-registers REST filters
 		// only; instantiating here (plugins_loaded:20) is safely before rest_api_init.

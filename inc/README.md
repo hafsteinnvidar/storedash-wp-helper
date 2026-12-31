@@ -128,6 +128,8 @@ Sanity check: `GET /wp-json/storedash/v1/ping`, `GET /wp-json/storedash/v1/verif
   signature header is `X-WooDash-Signature`.
 - **class-custom-order-statuses.php** — registers custom WC order statuses (e.g. ready-for-pickup);
   loaded early on `init` priority 0.
+- **class-backorder-line-marker.php** — at checkout, writes hidden line meta `_storedash_backordered` (units not in
+  stock) for "Allow" and "Allow, but notify customer" products. Storedash's "Order with backorder" email reads it.
 
 ---
 

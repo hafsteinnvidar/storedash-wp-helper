@@ -6,7 +6,7 @@ Tested up to: 7.1
 Requires PHP: 7.4
 WC requires at least: 6.0.0
 WC tested up to: 10.9
-Stable tag: 1.42.0
+Stable tag: 1.43.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -142,6 +142,9 @@ Your use of these services is subject to the Storedash Terms of Service
 (https://storedash.app/privacy).
 
 == Changelog ==
+
+= 1.43.0 =
+* New: Storedash can now tell which products in an order were on backorder, for products set to "Allow" as well as "Allow, but notify customer". This is used by the new "Order with backorder" email, which you turn on in Storedash under Settings > Emails.
 
 = 1.42.0 =
 * Fixed: Customers can now log in on custom storefronts when their password contains a quote or a backslash.
