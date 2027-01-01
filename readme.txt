@@ -6,7 +6,7 @@ Tested up to: 7.1
 Requires PHP: 7.4
 WC requires at least: 6.0.0
 WC tested up to: 10.9
-Stable tag: 1.43.1
+Stable tag: 1.44.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -130,6 +130,12 @@ Services operated by Storedash:
    - Data sent: OAuth connection parameters and store identifiers during initial
      setup, and health/diagnostic checks you trigger from the admin screen.
    - When: during onboarding and when you run diagnostics.
+   - Account emails: when a shopper asks for a new password or creates an account,
+     their email address, first name, user ID and the link for the email (which can
+     contain a password reset key) are sent, so Storedash can send the email in
+     your store's design. Staff accounts are never included. If Storedash does not
+     send the email, WordPress sends its own. Set the `storedash_account_email_url`
+     option to an empty value to turn this off.
 
 3. Storedash Live Chat — https://storedash-chat-service-5nte2.ondigitalocean.app
    - Data sent: the plugin loads the chat widget script and passes your store id;
@@ -142,6 +148,10 @@ Your use of these services is subject to the Storedash Terms of Service
 (https://storedash.app/privacy).
 
 == Changelog ==
+
+= 1.44.0 =
+* New: "Reset password" and "New account" emails to your customers can now be sent by Storedash, in your store's own email design. This is on when "Send emails from Storedash" is on and your email domain is verified. You can turn each one off in Storedash under Settings > Emails.
+* If Storedash cannot send one of these emails, WooCommerce sends its own, as before. Staff accounts always get the normal WordPress email.
 
 = 1.43.1 =
 * Fixed: Checkout no longer risks an error when another plugin adds order lines in a non-standard way.

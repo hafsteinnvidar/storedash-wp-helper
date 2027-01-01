@@ -284,6 +284,9 @@ class StoreDash_Bootstrap {
 		// Redirects password-reset and My Account links in emails to the
 		// storefront. No-ops unless storedash_storefront_url is set.
 		require_once STOREDASH_PATH . 'inc/modules/headless-account-emails.php';
+		// Sends shoppers' reset-password / new-account emails through Storedash,
+		// with WordPress's own email as the fallback.
+		require_once STOREDASH_PATH . 'inc/modules/account-emails.php';
 		StoreDash_Customer_Tokens::register_hooks();
 		StoreDash_Customer_Auth_Bridge::instance();
 
